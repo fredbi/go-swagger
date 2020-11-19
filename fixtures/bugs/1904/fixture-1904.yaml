@@ -1,0 +1,39 @@
+---
+swagger: "2.0"
+info:
+  version: 0.1.0
+  title: foo
+
+paths:
+  /mypath:
+    post:
+      parameters:
+        - $ref: "#/parameters/my_param"
+      responses:
+        202:
+          description: foo
+
+parameters:
+  my_param:
+    name: my_param
+    in: body
+    required: true
+    schema:
+      $ref: "#/definitions/my_composite_body"
+
+definitions:
+  body_base:
+    type: object
+    properties:
+      optional_property:
+        type: string
+      required_property:
+        type: string
+    required:
+      - required_property
+  my_composite_body:
+    allOf:
+      - $ref: "#/definitions/body_base"
+      - type: object
+        required:
+          - optional_property
