@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-openapi/analysis"
 	templatesrepo "github.com/go-openapi/codegen/templates-repo"
+	"github.com/go-swagger/go-swagger/generator/internal/funcmaps"
 	"github.com/go-swagger/go-swagger/generator/internal/language"
 )
 
@@ -104,6 +105,10 @@ type GenOpts struct {
 	ModulePath     string
 	MarkdownOutput string
 
+	// MarkdownAnchors sets how generate markdown declares link targets (--markdown-anchors, or
+	// `markdown: {anchors: ...}`): [MarkdownAnchorsGitHub], the default, or [MarkdownAnchorsAttributes].
+	MarkdownAnchors string
+
 	// Formatting configures how the generated go code is formatted.
 	// A `formatting:` section of the configuration file replaces it during Prepare.
 	Formatting FormattingOpts
@@ -163,6 +168,23 @@ func WithSpec(spec string) Option {
 // WithTarget sets the directory where generated code is written.
 func WithTarget(target string) Option {
 	return func(g *GenOpts) { g.Target = target }
+}
+
+// Values of [GenOpts.MarkdownAnchors].
+const (
+	// MarkdownAnchorsGitHub declares no ids: links point at the ids renderers derive from the heading text, as GitHub,
+	// GitLab and Hugo do. Headings of link targets hold a label and a go name, such as "Model: Pet".
+	MarkdownAnchorsGitHub = funcmaps.MarkdownAnchorsGitHub
+
+	// MarkdownAnchorsAttributes declares ids with heading attributes, such as "### Pet {#pet}", for Hugo, Pandoc,
+	// kramdown and MkDocs (attr_list).
+	MarkdownAnchorsAttributes = funcmaps.MarkdownAnchorsAttributes
+)
+
+// WithMarkdownAnchors sets how generate markdown declares link targets: [MarkdownAnchorsGitHub] or
+// [MarkdownAnchorsAttributes].
+func WithMarkdownAnchors(anchors string) Option {
+	return func(g *GenOpts) { g.MarkdownAnchors = anchors }
 }
 
 // WithViper sets an optional configuration whose `layout:` sections override the
