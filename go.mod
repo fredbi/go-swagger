@@ -17,8 +17,8 @@ require (
 	github.com/go-openapi/errors v0.22.9
 	github.com/go-openapi/go-yaml v0.0.4
 	github.com/go-openapi/loads v0.25.5
-	github.com/go-openapi/runtime v0.33.6
-	github.com/go-openapi/runtime/server-middleware v0.33.5
+	github.com/go-openapi/runtime v0.33.7-0.20261210163456-8384fbf83c0f
+	github.com/go-openapi/runtime/server-middleware v0.33.6-0.20261210163456-8384fbf83c0f
 	github.com/go-openapi/spec v1.0.2
 	github.com/go-openapi/strfmt v0.27.5
 	github.com/go-openapi/swag/conv v0.29.3
