@@ -445,7 +445,7 @@ func (b *codeGenOpBuilder) MakeResponse(receiver, name string, isSuccess bool, r
 
 	if resp.Schema != nil {
 		// resolve schema model
-		schema, ers := b.buildOperationSchema(fmt.Sprintf("%q", name), name+"Body", mangle(name+"Body"), receiver, "i", resp.Schema, resolver)
+		schema, ers := b.buildOperationSchema(fmt.Sprintf("%q", name), name+"Body", mangle(name+"Body"), receiver, "i", resp.Schema, resolver, true)
 		if ers != nil {
 			return GenResponse{}, ers
 		}
@@ -707,7 +707,7 @@ func (b *codeGenOpBuilder) MakeParameter(receiver string, resolver *typeResolver
 func (b *codeGenOpBuilder) MakeBodyParameter(res *GenParameter, resolver *typeResolver, sch *spec.Schema) error {
 	mangle := b.GenOpts.LanguageOpts.Mangler.GoName
 	// resolve schema model
-	schema, ers := b.buildOperationSchema(res.Path, b.Operation.ID+"ParamsBody", mangle(b.Operation.ID+" Body"), res.ReceiverName, res.IndexVar, sch, resolver)
+	schema, ers := b.buildOperationSchema(res.Path, b.Operation.ID+"ParamsBody", mangle(b.Operation.ID+" Body"), res.ReceiverName, res.IndexVar, sch, resolver, true)
 	if ers != nil {
 		return ers
 	}
@@ -799,7 +799,7 @@ func (b *codeGenOpBuilder) MakeBodyParameterItemsAndMaps(res *GenParameter, it *
 				next.IsAliased = true
 				break
 			}
-			if next.IsInterface || next.IsStream || next.IsBase64 {
+			if next.IsInterface || next.IsStream || next.IsBase64 || next.IsBinary {
 				next.HasValidations = false
 			}
 			next.NeedsIndex = next.HasValidations || next.Converter != "" || (next.IsCustomFormatter && !next.SkipParse)
@@ -958,7 +958,7 @@ func (b *codeGenOpBuilder) setBodyParamValidation(p *GenParameter) {
 	var hasSimpleBodyParams, hasSimpleBodyItems, hasSimpleBodyMap, hasModelBodyParams, hasModelBodyItems, hasModelBodyMap bool
 	s := p.Schema
 	if s != nil {
-		doNot := s.IsInterface || s.IsStream || s.IsBase64
+		doNot := s.IsInterface || s.IsStream || s.IsBase64 || s.IsBinary
 		// composition of primitive fields must be properly identified: hack this through
 		_, isPrimitive := primitives[s.GoType]
 		_, isFormatter := customFormatters[s.GoType]
@@ -969,7 +969,7 @@ func (b *codeGenOpBuilder) setBodyParamValidation(p *GenParameter) {
 
 		if s.IsArray && s.Items != nil {
 			it := s.Items
-			doNot = it.IsInterface || it.IsStream || it.IsBase64
+			doNot = it.IsInterface || it.IsStream || it.IsBase64 || it.IsBinary
 			hasSimpleBodyItems = !it.IsComplexObject && !it.IsAliased && !doNot
 			hasModelBodyItems = (it.IsComplexObject || it.IsAliased) && !doNot
 		}
@@ -1107,7 +1107,9 @@ func (b *codeGenOpBuilder) liftExtraSchemas(resolver, rslv *typeResolver, bs *sp
 // available from models or must be generated alongside the schema in the operations package.
 //
 // Duplicate extra schemas are pruned later on, when operations grouping in packages (e.g. from tags) takes place.
-func (b *codeGenOpBuilder) buildOperationSchema(schemaPath, containerName, schemaName, receiverName, indexVar string, sch *spec.Schema, resolver *typeResolver) (GenSchema, error) {
+//
+// With streamable set (a body parameter or a response), a binary string schema resolves as a stream: see [isBinaryStream].
+func (b *codeGenOpBuilder) buildOperationSchema(schemaPath, containerName, schemaName, receiverName, indexVar string, sch *spec.Schema, resolver *typeResolver, streamable bool) (GenSchema, error) {
 	var schema GenSchema
 
 	if sch == nil {
@@ -1115,6 +1117,7 @@ func (b *codeGenOpBuilder) buildOperationSchema(schemaPath, containerName, schem
 	}
 	shallowClonedResolver := *resolver
 	shallowClonedResolver.ModelsFullPkg = b.DefaultImports[b.ModelsPackage]
+	shallowClonedResolver.streamBinary = streamable && isBinaryStream(resolver.Doc.Spec(), sch)
 	rslv := &shallowClonedResolver
 
 	pascalize, ok := b.GenOpts.funcMap["pascalize"].(func(string) string)
@@ -1546,4 +1549,34 @@ func (f *responseFlags) handleResponse(v respSort) error {
 	f.responses = append(f.responses, gr)
 
 	return nil
+}
+
+// isBinaryStream reports whether sch is a "type": "string", "format": "binary" schema, inline or through local $ref's,
+// with no x-go-type on the way.
+//
+// At the top of a body parameter or a response, such a schema is a stream (io.ReadCloser, or io.Writer for a client
+// response). Anywhere else, "format": "binary" is strfmt.Binary. An x-go-type cancels the stream: the type it gives
+// is used as is.
+func isBinaryStream(root *spec.Swagger, sch *spec.Schema) bool {
+	const maxDepth = 32 // guard against a cyclic $ref chain
+
+	for range maxDepth {
+		if sch == nil {
+			return false
+		}
+		if _, hasExtType := sch.Extensions[extensions.GoType]; hasExtType {
+			return false
+		}
+		if sch.Ref.String() == "" {
+			return sch.Type.Contains(str) && len(sch.Type) == 1 && sch.Format == binary
+		}
+
+		next, err := spec.ResolveRef(root, &sch.Ref)
+		if err != nil {
+			return false
+		}
+		sch = next
+	}
+
+	return false
 }
