@@ -1131,6 +1131,7 @@ func (b *codeGenOpBuilder) buildOperationSchema(schemaPath, containerName, schem
 	}
 
 	sc := schemaGenContext{
+		diagnostics:                b.GenOpts.diagnostics,
 		Path:                       schemaPath,
 		Name:                       containerName,
 		Receiver:                   receiverName,
