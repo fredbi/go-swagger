@@ -19,8 +19,8 @@ github.com/frankban/quicktest v1.14.6 h1:7Xjx+VpznH+oBnejlPUj8oUpdxnVs4f8XU8WnHk
 github.com/frankban/quicktest v1.14.6/go.mod h1:4ptaffx2x8+WTWXmUCuVU6aPUX1/Mz7zb5vbUoiM6w0=
 github.com/fsnotify/fsnotify v1.10.1 h1:b0/UzAf9yR5rhf3RPm9gf3ehBPpf0oZKIjtpKrx59Ho=
 github.com/fsnotify/fsnotify v1.10.1/go.mod h1:TLheqan6HD6GBK6PrDWyDPBaEV8LspOxvPSjC+bVfgo=
-github.com/go-openapi/analysis v1.0.2 h1:tw0F2PCPAg1MmLJT+wdn2F7h54VJKE3eY/lGTlkInP4=
-github.com/go-openapi/analysis v1.0.2/go.mod h1:u2Q/Pl+DHAIZ300r9QoWTHJ8MAPN7OwL2rKeEEKLz2I=
+github.com/go-openapi/analysis v1.0.3-0.20261211121834-8ff4c3dc2b98 h1:ll6yMHdz0JjUuoIOMgfQXoW4JuXCiI5W+UVL8kft7uw=
+github.com/go-openapi/analysis v1.0.3-0.20261211121834-8ff4c3dc2b98/go.mod h1:KEE3oF9ykBvCbI977ljHHQhTYam7E4vWrboswgGgxeI=
 github.com/go-openapi/codegen v0.0.11 h1:ne3PQio4RmAFFPpSn+rA5/Bi1r+nFlYIhd/6xk6esek=
 github.com/go-openapi/codegen v0.0.11/go.mod h1:4l2GZ3mm5TUsTj0EvRihx6uGO8YiVdDQEfiROQhn/XY=
 github.com/go-openapi/codegen/formatting/enable/gofumpt v0.0.11 h1:FuTqW5WEH2e7LSq/66UvHI84yuWeuRzrCR6hEt7HNtg=

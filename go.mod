@@ -9,7 +9,7 @@ require (
 	github.com/SladkyCitron/slogcolor v1.9.0
 	github.com/creack/pty v1.1.24
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/go-openapi/analysis v1.0.2
+	github.com/go-openapi/analysis v1.0.3-0.20261211121834-8ff4c3dc2b98
 	github.com/go-openapi/codegen v0.0.11
 	github.com/go-openapi/codegen/formatting/enable/gofumpt v0.0.11
 	github.com/go-openapi/codegen/mangling v0.0.11
