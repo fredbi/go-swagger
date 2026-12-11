@@ -11,6 +11,7 @@ import (
 	flags "github.com/jessevdk/go-flags"
 
 	"github.com/go-swagger/go-swagger/cmd/swagger/commands"
+	"github.com/go-swagger/go-swagger/cmd/swagger/internal/diag"
 )
 
 var opts struct {
@@ -156,6 +157,7 @@ It aims to represent the contract of your API with a language agnostic descripti
 func run(parser *flags.Parser, args []string) error {
 	opts.Quiet = func() {
 		log.SetOutput(io.Discard)
+		diag.SetQuiet()
 	}
 
 	opts.LogFile = func(logfile string) {
@@ -164,6 +166,7 @@ func run(parser *flags.Parser, args []string) error {
 			log.Fatalf("cannot write to file %s: %v", logfile, err)
 		}
 		log.SetOutput(f)
+		diag.SetOutput(f)
 	}
 
 	_, err := parser.ParseArgs(args)
