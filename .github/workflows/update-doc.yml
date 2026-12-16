@@ -131,6 +131,11 @@ jobs:
           npm test
           npm run dist
       -
+        name: Fetch the playground shortcode
+        # The script pins the release of github.com/go-openapi/playground and checks the
+        # tarball's SHA-256 before it extracts it.
+        run: hack/doc-site/hugo/fetch-playground.sh
+      -
         name: Build site with Hugo
         uses: crazy-max/ghaction-hugo@v3.3.0
         with:
