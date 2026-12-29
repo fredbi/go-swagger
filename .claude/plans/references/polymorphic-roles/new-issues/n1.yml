@@ -1,0 +1,24 @@
+swagger: "2.0"
+info: {title: n1, version: "1"}
+paths: {}
+definitions:
+  Animal:
+    type: object
+    discriminator: kind
+    required: [kind]
+    properties:
+      kind: {type: string}
+      name: {type: string}
+  Mammal:
+    discriminator: kind
+    allOf:
+      - $ref: '#/definitions/Animal'
+      - type: object
+        properties:
+          legs: {type: integer}
+  Dog:
+    allOf:
+      - $ref: '#/definitions/Mammal'
+      - type: object
+        properties:
+          bark: {type: string}

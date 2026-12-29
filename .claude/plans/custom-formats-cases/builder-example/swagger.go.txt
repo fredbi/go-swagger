@@ -1,0 +1,16 @@
+package custom
+
+import (
+	"strings"
+	"text/template"
+
+	_ "github.com/go-openapi/jsonpointer"
+	"github.com/go-openapi/strfmt"
+)
+
+func RegisterFormats(r strfmt.ExtendedRegistry) error {
+	r.Add("sku", new(SKU), func(s string) bool { return strings.HasPrefix(s, "K") })
+	return r.AddNumber("number", "decimal", new(Decimal), IsDecimal)
+}
+
+func AddFuncs(f template.FuncMap) { f["shout"] = strings.ToUpper }

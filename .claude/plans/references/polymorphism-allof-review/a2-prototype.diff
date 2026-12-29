@@ -1,0 +1,53 @@
+diff --git a/generator/templates/schema.gotmpl b/generator/templates/schema.gotmpl
+index cf414c9..fd1cbc5 100644
+--- a/generator/templates/schema.gotmpl
++++ b/generator/templates/schema.gotmpl
+@@ -11,7 +11,7 @@ type {{ .GoName }} {{ template "typeSchemaType" . }}{{/* For types declared as $
+   {{- if or .IsComplexObject .IsTuple .IsAdditionalProperties }}{{/* TODO(fred): handle case of subtype inheriting from base type with AdditionalProperties, issue #2220 */}}
+ {{ if .Name }}type {{ if not .IsExported }}{{ .Name }}{{ else }}{{ .GoName }}{{ end }}{{ end }} {{ template "schemaBody" . }}
+     {{- range .Properties }}
+-      {{- if .IsBaseType }}
++      {{- if and .IsBaseType (not $.IsTuple) }}
+         // {{ .GoName}} gets the {{ humanize .Name }} of this base type.{{/* all properties which are of a base type propagate its interface */}}
+         func ({{ $.ReceiverName}} *{{ $.GoName}}) {{ .GoName}}() {{ template "schemaType" . }}{
+           {{- if eq $.DiscriminatorField .Name }}
+diff --git a/generator/templates/schemabody.gotmpl b/generator/templates/schemabody.gotmpl
+index d78181b..d207186 100644
+--- a/generator/templates/schemabody.gotmpl
++++ b/generator/templates/schemabody.gotmpl
+@@ -45,7 +45,7 @@
+     {{ end }}
+   {{ end }}
+   {{range .Properties}}
+-    {{ if or (not $.IsExported) ($.IsBaseType) (.IsBaseType) }}
++    {{ if or (not $.IsExported) ($.IsBaseType) (and .IsBaseType (not $.IsTuple)) }}
+       {{ if $.IsTuple }}{{ template "privtuplefield" . }}{{ else }}{{template "privstructfield" . }}{{ end }}{{ else }}{{ if $.IsTuple }}{{ template "tuplefield" . }}{{ else }}{{template "structfield" . }}{{ end }}{{ end}}
+   {{ end }}
+   {{- if .HasAdditionalProperties }}
+diff --git a/generator/templates/serializers/tuple.gotmpl b/generator/templates/serializers/tuple.gotmpl
+index a4ce6c3..29ff345 100644
+--- a/generator/templates/serializers/tuple.gotmpl
++++ b/generator/templates/serializers/tuple.gotmpl
+@@ -15,6 +15,12 @@ func ({{.ReceiverName}} *{{ .GoName }}) UnmarshalJSON(raw []byte) error {
+   var lastIndex int
+   {{ end }}
+   {{ range $idx, $val := .Properties }}if len(stage1) > {{ $idx }} {
++    {{- if .IsBaseType }}
++    data{{ .GoName }}, err := Unmarshal{{ .GoType }}(bytes.NewReader(stage1[{{ $idx }}]), runtime.JSONConsumer())
++    if err != nil {
++      return err
++    }
++    {{- else }}
+     var data{{ .GoName }} {{ template "dereffedSchemaType" . }}
+     buf = bytes.NewBuffer(stage1[{{ $idx }}])
+     dec := json.NewDecoder(buf)
+@@ -22,7 +28,8 @@ func ({{.ReceiverName}} *{{ .GoName }}) UnmarshalJSON(raw []byte) error {
+     if err := dec.Decode(&data{{ .GoName }}); err != nil {
+       return err
+     }
+-    {{ .ReceiverName }}.{{ if .IsExported }}{{ .GoName }}{{ else }}{{ camelize .Name }}{{ end }} = {{ if .IsNullable }}&{{ end }}data{{ .GoName }}
++    {{- end }}
++    {{ .ReceiverName }}.{{ if .IsExported }}{{ .GoName }}{{ else }}{{ camelize .Name }}{{ end }} = {{ if and .IsNullable (not .IsBaseType) }}&{{ end }}data{{ .GoName }}
+     {{ if $.AdditionalItems }}
+     lastIndex = {{ $idx }}
+     {{ end }}

@@ -1,0 +1,10 @@
+formats:
+  decimal: {type: number, go_type: Decimal, import: github.com/shopspring/decimal}
+  currency: {type: string, go_type: strfmt.Currency}
+  mydur: {type: string, go_type: strfmt.Duration}
+  plain: {type: string, go_type: string}
+  bigDecimal: {type: number, go_type: Decimal, import: github.com/shopspring/decimal}
+  double: {type: number, go_type: Decimal, import: github.com/shopspring/decimal}
+  v2dec: {type: number, go_type: Decimal, import: github.com/cockroachdb/apd/v3}
+  goint: {type: integer, go_type: int}
+  mytext: {type: string, go_type: Decimal, import: github.com/shopspring/decimal}

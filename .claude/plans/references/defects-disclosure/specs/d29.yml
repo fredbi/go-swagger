@@ -1,0 +1,22 @@
+swagger: "2.0"
+info: {title: d29, version: "1"}
+responses:
+  Problem:
+    description: a problem
+    schema:
+      type: object
+      properties:
+        message: {type: string}
+paths:
+  /foo:
+    get:
+      operationId: getFoo
+      responses:
+        200: {description: ok}
+        422: {$ref: '#/responses/Problem'}
+  /bar:
+    get:
+      operationId: getBar
+      responses:
+        200: {description: ok}
+        422: {$ref: '#/responses/Problem'}

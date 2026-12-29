@@ -1,0 +1,89 @@
+diff --git a/generator/model.go b/generator/model.go
+index 4b1b78f..731d390 100644
+--- a/generator/model.go
++++ b/generator/model.go
+@@ -10,6 +10,7 @@ import (
+ 	"os"
+ 	"path"
+ 	"path/filepath"
++	"reflect"
+ 	"slices"
+ 	"sort"
+ 	"strconv"
+@@ -789,7 +790,8 @@ func (sg *schemaGenContext) buildProperties() error {
+ 		return err
+ 	}
+ 
+-	for k, v := range sg.Schema.Properties {
++	for _, k := range slices.Sorted(maps.Keys(sg.Schema.Properties)) {
++		v := sg.Schema.Properties[k]
+ 		vv := v
+ 
+ 		// check if this requires de-anonymizing, if so lift this as a new struct and extra schema
+@@ -1167,7 +1169,7 @@ func (sg *schemaGenContext) buildAdditionalProperties() error {
+ 			sg.MergeResult(pg, false)
+ 			sg.ExtraSchemas[pg.Name] = pg.GenSchema
+ 
+-			sg.Schema.AdditionalProperties.Schema = spec.RefProperty("#/definitions/" + pg.Name)
++			sg.Schema.AdditionalProperties = &spec.SchemaOrBool{Allows: true, Schema: spec.RefProperty("#/definitions/" + pg.Name)}
+ 			sg.IsVirtual = true
+ 
+ 			comprop := sg.NewAdditionalProperty(*sg.Schema.AdditionalProperties.Schema)
+@@ -1302,6 +1304,16 @@ func (sg *schemaGenContext) makeNewType(name string, schema spec.Schema) *schema
+ 	if sp.Definitions == nil {
+ 		sp.Definitions = make(spec.Definitions)
+ 	}
++	if existing, taken := sp.Definitions[name]; taken && name != sg.Name && !reflect.DeepEqual(existing, schema) {
++		base := name
++		for i := 1; ; i++ {
++			name = base + strconv.Itoa(i)
++			other, used := sp.Definitions[name]
++			if !used || reflect.DeepEqual(other, schema) {
++				break
++			}
++		}
++	}
+ 	sp.Definitions[name] = schema
+ 	pg := schemaGenContext{
+ 		diagnostics:                sg.diagnostics,
+@@ -1357,7 +1369,7 @@ func (sg *schemaGenContext) buildArray() error {
+ 		if err != nil {
+ 			return err
+ 		}
+-		sg.Schema.Items.Schema = field
++		sg.Schema.Items = &spec.SchemaOrArray{Schema: field}
+ 
+ 		return sg.makeGenSchema()
+ 	}
+@@ -1370,7 +1382,7 @@ func (sg *schemaGenContext) buildArray() error {
+ 		}
+ 		sg.MergeResult(pg, false)
+ 		sg.ExtraSchemas[pg.Name] = pg.GenSchema
+-		sg.Schema.Items.Schema = spec.RefProperty("#/definitions/" + pg.Name)
++		sg.Schema.Items = &spec.SchemaOrArray{Schema: spec.RefProperty("#/definitions/" + pg.Name)}
+ 		sg.IsVirtual = true
+ 		return sg.makeGenSchema()
+ 	}
+@@ -1565,7 +1577,7 @@ func (sg *schemaGenContext) buildAdditionalItems() error {
+ 			if err := pg.makeGenSchema(); err != nil {
+ 				return err
+ 			}
+-			sg.Schema.AdditionalItems.Schema = spec.RefProperty("#/definitions/" + pg.Name)
++			sg.Schema.AdditionalItems = &spec.SchemaOrBool{Allows: true, Schema: spec.RefProperty("#/definitions/" + pg.Name)}
+ 			pg.GenSchema.HasValidations = true
+ 			sg.MergeResult(pg, false)
+ 			sg.ExtraSchemas[pg.Name] = pg.GenSchema
+diff --git a/generator/support.go b/generator/support.go
+index 6b8998f..406ccdc 100644
+--- a/generator/support.go
++++ b/generator/support.go
+@@ -326,7 +326,8 @@ func (a *appGenerator) makeCodegenApp() (GenApp, error) {
+ 	sharedAnalysis := newModelAnalysis(a.SpecDoc, a.Analyzed, a.GenOpts)
+ 
+ 	genModels := make(GenDefinitions, 0, len(a.Models))
+-	for mn, m := range a.Models {
++	for _, mn := range slices.Sorted(maps.Keys(a.Models)) {
++		m := a.Models[mn]
+ 		model, errDef := makeGenDefinitionWithAnalysis(
+ 			mn,
+ 			a.ModelsPackage,

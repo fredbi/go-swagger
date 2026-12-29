@@ -1,0 +1,77 @@
+diff --git a/generator/model.go b/generator/model.go
+index 4b1b78f0b..52de20c4d 100644
+--- a/generator/model.go
++++ b/generator/model.go
+@@ -2194,7 +2194,7 @@ func (sg *schemaGenContext) makeGenSchema() error {
+ 
+ 	// usage of a polymorphic base type is rendered with getter funcs on private properties.
+ 	// In the case of aliased types, the value expression remains unchanged to the receiver.
+-	if tpe.IsArray && tpe.ElemType != nil && tpe.ElemType.IsBaseType && sg.GenSchema.ValueExpression != sg.GenSchema.ReceiverName {
++	if tpe.IsArray && tpe.ElemType != nil && tpe.ElemType.IsBaseType && sg.GenSchema.ValueExpression != sg.GenSchema.ReceiverName && sg.Schema.Ref.String() == "" {
+ 		sg.GenSchema.ValueExpression += asMethod
+ 	}
+ 
+diff --git a/generator/templates/schema.gotmpl b/generator/templates/schema.gotmpl
+index cf414c987..a61d6b69a 100644
+--- a/generator/templates/schema.gotmpl
++++ b/generator/templates/schema.gotmpl
+@@ -1,4 +1,4 @@
+-{{- if and .IsBaseType .IsExported (not .IsSuperAlias) }}
++{{- if and .IsBaseType .HasDiscriminator .IsExported (not .IsSuperAlias) }}
+   {{- template "schemaPolymorphic" . }}
+ {{- else if .IsSuperAlias }}
+ type {{ .GoName }} {{ template "typeSchemaType" . }}{{/* For types declared as $ref on some other type, just declare the type as a golang _aliased_ type, e.g. type A = B. No method shall be redeclared.  */}}
+@@ -8,7 +8,32 @@ type {{ .GoName }} {{ template "typeSchemaType" . }}{{/* For types declared as $
+ {{- else if .IsEmbedded }}
+   {{- template "schemaEmbedded" . }}
+ {{- else }}
+-  {{- if or .IsComplexObject .IsTuple .IsAdditionalProperties }}{{/* TODO(fred): handle case of subtype inheriting from base type with AdditionalProperties, issue #2220 */}}
++  {{- if and .IsMap .AdditionalProperties .AdditionalProperties.IsBaseType (not .AdditionalProperties.IsArray) (not .AdditionalProperties.IsMap) .IsExported (not .Properties) }}
++type {{ .GoName }} {{ template "typeSchemaType" . }}
++
++// UnmarshalJSON unmarshals a map of polymorphic [{{ .AdditionalProperties.GoType }}].
++func ({{ .ReceiverName }} *{{ .GoName }}) UnmarshalJSON(raw []byte) error {
++  var elements map[string]json.RawMessage
++  if err := json.Unmarshal(raw, &elements); err != nil {
++    return err
++  }
++  if elements == nil {
++    *{{ .ReceiverName }} = nil
++    return nil
++  }
++  result := make({{ .GoName }}, len(elements))
++  for k, element := range elements {
++    obj, err := Unmarshal{{ dropPackage .AdditionalProperties.GoType }}(bytes.NewReader(element), runtime.JSONConsumer())
++    if err != nil {
++      return err
++    }
++    result[k] = obj
++  }
++  *{{ .ReceiverName }} = result
++
++  return nil
++}
++  {{- else if or .IsComplexObject .IsTuple .IsAdditionalProperties }}{{/* TODO(fred): handle case of subtype inheriting from base type with AdditionalProperties, issue #2220 */}}
+ {{ if .Name }}type {{ if not .IsExported }}{{ .Name }}{{ else }}{{ .GoName }}{{ end }}{{ end }} {{ template "schemaBody" . }}
+     {{- range .Properties }}
+       {{- if .IsBaseType }}
+@@ -45,6 +70,19 @@ type {{ .GoName }} {{ template "typeSchemaType" . }}{{/* For types declared as $
+     {{- end }}
+   {{- else }}
+ type {{ .GoName }} {{ template "typeSchemaType" . }}
++    {{- if and .IsArray .IsBaseType .Items .Items.IsBaseType (not .Items.IsArray) .IsExported }}
++
++// UnmarshalJSON unmarshals a slice of polymorphic [{{ .Items.GoType }}].
++func ({{ .ReceiverName }} *{{ .GoName }}) UnmarshalJSON(raw []byte) error {
++  elements, err := Unmarshal{{ dropPackage .Items.GoType }}Slice(bytes.NewReader(raw), runtime.JSONConsumer())
++  if err != nil {
++    return err
++  }
++  *{{ .ReceiverName }} = elements
++
++  return nil
++}
++    {{- end }}
+   {{- end }}
+   {{- if (and .IsPrimitive .IsAliased .IsCustomFormatter (not (stringContains .Zero "(\""))) }}
+     {{ template "serializersAliased" . }}

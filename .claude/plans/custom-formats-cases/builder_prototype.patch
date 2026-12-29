@@ -1,0 +1,4605 @@
+diff -ruN base/cmd/swagger/app/build.go src/cmd/swagger/app/build.go
+--- base/cmd/swagger/app/build.go	1970-01-01 01:00:00.000000000 +0100
++++ src/cmd/swagger/app/build.go	2026-12-28 01:04:21.434461140 +0100
+@@ -0,0 +1,141 @@
++package app
++
++import (
++	"errors"
++	"fmt"
++	"go/parser"
++	"go/token"
++	"io/fs"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime/debug"
++	"strings"
++)
++
++const self = "github.com/go-swagger/go-swagger"
++
++type buildCommand struct {
++	With   string `long:"with" required:"true" description:"import path of the package"`
++	Module string `long:"module-dir" default:"." description:"directory of the module that has the package"`
++	Plugin bool   `long:"plugin" description:"build a go plugin for this swagger, instead of a new swagger"`
++	Source string `long:"source" description:"go-swagger source directory (development builds)"`
++	Output string `long:"output" short:"o" required:"true"`
++}
++
++func (b *buildCommand) Execute([]string) error {
++	info, ok := debug.ReadBuildInfo()
++	if !ok {
++		return errors.New("no build info")
++	}
++	userDir, err := filepath.Abs(b.Module)
++	if err != nil {
++		return err
++	}
++	userModule, err := goCommand(userDir, "list", "-m")
++	if err != nil {
++		return err
++	}
++	userModule = strings.TrimSpace(userModule)
++	pkgDir := filepath.Join(userDir, strings.TrimPrefix(b.With, userModule))
++	hasFuncs, hasFormats, err := exports(pkgDir)
++	if err != nil {
++		return err
++	}
++	output, _ := filepath.Abs(b.Output)
++
++	dir, err := os.MkdirTemp("", "swagger-build")
++	if err != nil {
++		return err
++	}
++	defer os.RemoveAll(dir)
++
++	settings := map[string]string{}
++	for _, s := range info.Settings {
++		settings[s.Key] = s.Value
++	}
++
++	var mod, main strings.Builder
++	fmt.Fprintf(&mod, "module swagger.build/custom\n\ngo 1.26.0\ntoolchain %s\n\nrequire %s v0.0.0\nreplace %s => %s\n", info.GoVersion, userModule, userModule, userDir)
++	args := []string{"build", "-o", output}
++	if b.Plugin {
++		if settings["CGO_ENABLED"] != "1" {
++			return errors.New("this swagger is built with CGO_ENABLED=0 and can't load a plugin: build a new swagger instead, without --plugin")
++		}
++		for _, dep := range info.Deps {
++			fmt.Fprintf(&mod, "replace %s => %s %s\n", dep.Path, dep.Path, dep.Version)
++		}
++		args = append(args, "-buildmode=plugin")
++		for _, flag := range []string{"-tags", "-trimpath", "-race"} {
++			if value, ok := settings[flag]; ok {
++				args = append(args, flag+"="+value)
++			}
++		}
++		fmt.Fprintf(&main, "package main\n\nimport (\n\t\"text/template\"\n\n\tp %q\n\t\"github.com/go-openapi/strfmt\"\n)\n\nvar (\n\t_ template.FuncMap\n\t_ strfmt.Registry\n)\n\n", b.With)
++		if hasFuncs {
++			main.WriteString("func AddFuncs(f template.FuncMap) { p.AddFuncs(f) }\n")
++		}
++		if hasFormats {
++			main.WriteString("func RegisterFormats(r strfmt.ExtendedRegistry) error { return p.RegisterFormats(r) }\n")
++		}
++	} else {
++		version := info.Main.Version
++		if b.Source != "" {
++			fmt.Fprintf(&mod, "require %s v0.0.0\nreplace %s => %s\n", self, self, b.Source)
++		} else {
++			fmt.Fprintf(&mod, "require %s %s\n", self, version)
++		}
++		args = append(args, "-ldflags=-s -w")
++		fmt.Fprintf(&main, "package main\n\nimport (\n\tp %q\n\t%q\n\t%q\n)\n\nfunc main() {\n", b.With, self+"/cmd/swagger/app", self+"/generator")
++		if hasFuncs {
++			main.WriteString("\tgenerator.LinkFuncs(p.AddFuncs)\n")
++		}
++		if hasFormats {
++			main.WriteString("\tgenerator.LinkFormats(p.RegisterFormats)\n")
++		}
++		main.WriteString("\tapp.Main()\n}\n")
++	}
++	for name, content := range map[string]string{"go.mod": mod.String(), "main.go": main.String()} {
++		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
++			return err
++		}
++	}
++	if _, err := goCommand(dir, "mod", "tidy"); err != nil {
++		return err
++	}
++	_, err = goCommand(dir, append(args, ".")...)
++
++	return err
++}
++
++func goCommand(dir string, args ...string) (string, error) {
++	cmd := exec.Command("go", args...)
++	cmd.Dir = dir
++	cmd.Env = append(os.Environ(), "GOWORK=off")
++	var stderr strings.Builder
++	cmd.Stderr = &stderr
++	out, err := cmd.Output()
++	if err != nil {
++		return "", fmt.Errorf("go %s: %w\n%s", args[0], err, stderr.String())
++	}
++
++	return string(out), nil
++}
++
++func exports(dir string) (funcs, formats bool, err error) {
++	pkgs, err := parser.ParseDir(token.NewFileSet(), dir, func(f fs.FileInfo) bool { return !strings.HasSuffix(f.Name(), "_test.go") }, 0)
++	if err != nil {
++		return false, false, err
++	}
++	for _, pkg := range pkgs {
++		for _, file := range pkg.Files {
++			funcs = funcs || file.Scope.Lookup("AddFuncs") != nil
++			formats = formats || file.Scope.Lookup("RegisterFormats") != nil
++		}
++	}
++	if !funcs && !formats {
++		return false, false, fmt.Errorf("%s exports neither AddFuncs nor RegisterFormats", dir)
++	}
++
++	return funcs, formats, nil
++}
+diff -ruN base/cmd/swagger/app/completion/swagger.bash src/cmd/swagger/app/completion/swagger.bash
+--- base/cmd/swagger/app/completion/swagger.bash	1970-01-01 01:00:00.000000000 +0100
++++ src/cmd/swagger/app/completion/swagger.bash	2026-12-28 00:54:25.000000000 +0100
+@@ -0,0 +1,430 @@
++# bash completion V2 for swagger                              -*- shell-script -*-
++# SPDX-FileCopyrightText: Copyright 2013-2023 The Cobra Authors
++# SPDX-License-Identifier: Apache-2.0
++#
++# Rendered by hack/completion-scripts with github.com/spf13/cobra v1.10.2. Do not edit.
++
++__swagger_debug()
++{
++    if [[ -n ${BASH_COMP_DEBUG_FILE-} ]]; then
++        echo "$*" >> "${BASH_COMP_DEBUG_FILE}"
++    fi
++}
++
++# Macs have bash3 for which the bash-completion package doesn't include
++# _init_completion. This is a minimal version of that function.
++__swagger_init_completion()
++{
++    COMPREPLY=()
++    _get_comp_words_by_ref "$@" cur prev words cword
++}
++
++# This function calls the swagger program to obtain the completion
++# results and the directive.  It fills the 'out' and 'directive' vars.
++__swagger_get_completion_results() {
++    local requestComp lastParam lastChar args
++
++    # Prepare the command to request completions for the program.
++    # Calling ${words[0]} instead of directly swagger allows handling aliases
++    args=("${words[@]:1}")
++    requestComp="${words[0]} __complete ${args[*]}"
++
++    lastParam=${words[$((${#words[@]}-1))]}
++    lastChar=${lastParam:$((${#lastParam}-1)):1}
++    __swagger_debug "lastParam ${lastParam}, lastChar ${lastChar}"
++
++    if [[ -z ${cur} && ${lastChar} != = ]]; then
++        # If the last parameter is complete (there is a space following it)
++        # We add an extra empty parameter so we can indicate this to the go method.
++        __swagger_debug "Adding extra empty parameter"
++        requestComp="${requestComp} ''"
++    fi
++
++    # When completing a flag with an = (e.g., swagger -n=<TAB>)
++    # bash focuses on the part after the =, so we need to remove
++    # the flag part from $cur
++    if [[ ${cur} == -*=* ]]; then
++        cur="${cur#*=}"
++    fi
++
++    __swagger_debug "Calling ${requestComp}"
++    # Use eval to handle any environment variables and such
++    out=$(eval "${requestComp}" 2>/dev/null)
++
++    # Extract the directive integer at the very end of the output following a colon (:)
++    directive=${out##*:}
++    # Remove the directive
++    out=${out%:*}
++    if [[ ${directive} == "${out}" ]]; then
++        # There is not directive specified
++        directive=0
++    fi
++    __swagger_debug "The completion directive is: ${directive}"
++    __swagger_debug "The completions are: ${out}"
++}
++
++__swagger_process_completion_results() {
++    local shellCompDirectiveError=1
++    local shellCompDirectiveNoSpace=2
++    local shellCompDirectiveNoFileComp=4
++    local shellCompDirectiveFilterFileExt=8
++    local shellCompDirectiveFilterDirs=16
++    local shellCompDirectiveKeepOrder=32
++
++    if (((directive & shellCompDirectiveError) != 0)); then
++        # Error code.  No completion.
++        __swagger_debug "Received error from custom completion go code"
++        return
++    else
++        if (((directive & shellCompDirectiveNoSpace) != 0)); then
++            if [[ $(type -t compopt) == builtin ]]; then
++                __swagger_debug "Activating no space"
++                compopt -o nospace
++            else
++                __swagger_debug "No space directive not supported in this version of bash"
++            fi
++        fi
++        if (((directive & shellCompDirectiveKeepOrder) != 0)); then
++            if [[ $(type -t compopt) == builtin ]]; then
++                # no sort isn't supported for bash less than < 4.4
++                if [[ ${BASH_VERSINFO[0]} -lt 4 || ( ${BASH_VERSINFO[0]} -eq 4 && ${BASH_VERSINFO[1]} -lt 4 ) ]]; then
++                    __swagger_debug "No sort directive not supported in this version of bash"
++                else
++                    __swagger_debug "Activating keep order"
++                    compopt -o nosort
++                fi
++            else
++                __swagger_debug "No sort directive not supported in this version of bash"
++            fi
++        fi
++        if (((directive & shellCompDirectiveNoFileComp) != 0)); then
++            if [[ $(type -t compopt) == builtin ]]; then
++                __swagger_debug "Activating no file completion"
++                compopt +o default
++            else
++                __swagger_debug "No file completion directive not supported in this version of bash"
++            fi
++        fi
++    fi
++
++    # Separate activeHelp from normal completions
++    local completions=()
++    local activeHelp=()
++    __swagger_extract_activeHelp
++
++    if (((directive & shellCompDirectiveFilterFileExt) != 0)); then
++        # File extension filtering
++        local fullFilter="" filter filteringCmd
++
++        # Do not use quotes around the $completions variable or else newline
++        # characters will be kept.
++        for filter in ${completions[*]}; do
++            fullFilter+="$filter|"
++        done
++
++        filteringCmd="_filedir $fullFilter"
++        __swagger_debug "File filtering command: $filteringCmd"
++        $filteringCmd
++    elif (((directive & shellCompDirectiveFilterDirs) != 0)); then
++        # File completion for directories only
++
++        local subdir
++        subdir=${completions[0]}
++        if [[ -n $subdir ]]; then
++            __swagger_debug "Listing directories in $subdir"
++            pushd "$subdir" >/dev/null 2>&1 && _filedir -d && popd >/dev/null 2>&1 || return
++        else
++            __swagger_debug "Listing directories in ."
++            _filedir -d
++        fi
++    else
++        __swagger_handle_completion_types
++    fi
++
++    __swagger_handle_special_char "$cur" :
++    __swagger_handle_special_char "$cur" =
++
++    # Print the activeHelp statements before we finish
++    __swagger_handle_activeHelp
++}
++
++__swagger_handle_activeHelp() {
++    # Print the activeHelp statements
++    if ((${#activeHelp[*]} != 0)); then
++        if [ -z $COMP_TYPE ]; then
++            # Bash v3 does not set the COMP_TYPE variable.
++            printf "\n";
++            printf "%s\n" "${activeHelp[@]}"
++            printf "\n"
++            __swagger_reprint_commandLine
++            return
++        fi
++
++        # Only print ActiveHelp on the second TAB press
++        if [ $COMP_TYPE -eq 63 ]; then
++            printf "\n"
++            printf "%s\n" "${activeHelp[@]}"
++
++            if ((${#COMPREPLY[*]} == 0)); then
++                # When there are no completion choices from the program, file completion
++                # may kick in if the program has not disabled it; in such a case, we want
++                # to know if any files will match what the user typed, so that we know if
++                # there will be completions presented, so that we know how to handle ActiveHelp.
++                # To find out, we actually trigger the file completion ourselves;
++                # the call to _filedir will fill COMPREPLY if files match.
++                if (((directive & shellCompDirectiveNoFileComp) == 0)); then
++                    __swagger_debug "Listing files"
++                    _filedir
++                fi
++            fi
++
++            if ((${#COMPREPLY[*]} != 0)); then
++                # If there are completion choices to be shown, print a delimiter.
++                # Re-printing the command-line will automatically be done
++                # by the shell when it prints the completion choices.
++                printf -- "--"
++            else
++                # When there are no completion choices at all, we need
++                # to re-print the command-line since the shell will
++                # not be doing it itself.
++                __swagger_reprint_commandLine
++            fi
++        elif [ $COMP_TYPE -eq 37 ] || [ $COMP_TYPE -eq 42 ]; then
++            # For completion type: menu-complete/menu-complete-backward and insert-completions
++            # the completions are immediately inserted into the command-line, so we first
++            # print the activeHelp message and reprint the command-line since the shell won't.
++            printf "\n"
++            printf "%s\n" "${activeHelp[@]}"
++
++            __swagger_reprint_commandLine
++        fi
++    fi
++}
++
++__swagger_reprint_commandLine() {
++    # The prompt format is only available from bash 4.4.
++    # We test if it is available before using it.
++    if (x=${PS1@P}) 2> /dev/null; then
++        printf "%s" "${PS1@P}${COMP_LINE[@]}"
++    else
++        # Can't print the prompt.  Just print the
++        # text the user had typed, it is workable enough.
++        printf "%s" "${COMP_LINE[@]}"
++    fi
++}
++
++# Separate activeHelp lines from real completions.
++# Fills the $activeHelp and $completions arrays.
++__swagger_extract_activeHelp() {
++    local activeHelpMarker="_activeHelp_ "
++    local endIndex=${#activeHelpMarker}
++
++    while IFS='' read -r comp; do
++        [[ -z $comp ]] && continue
++
++        if [[ ${comp:0:endIndex} == $activeHelpMarker ]]; then
++            comp=${comp:endIndex}
++            __swagger_debug "ActiveHelp found: $comp"
++            if [[ -n $comp ]]; then
++                activeHelp+=("$comp")
++            fi
++        else
++            # Not an activeHelp line but a normal completion
++            completions+=("$comp")
++        fi
++    done <<<"${out}"
++}
++
++__swagger_handle_completion_types() {
++    __swagger_debug "__swagger_handle_completion_types: COMP_TYPE is $COMP_TYPE"
++
++    case $COMP_TYPE in
++    37|42)
++        # Type: menu-complete/menu-complete-backward and insert-completions
++        # If the user requested inserting one completion at a time, or all
++        # completions at once on the command-line we must remove the descriptions.
++        # https://github.com/spf13/cobra/issues/1508
++
++        # If there are no completions, we don't need to do anything
++        (( ${#completions[@]} == 0 )) && return 0
++
++        local tab=$'\t'
++
++        # Strip any description and escape the completion to handled special characters
++        IFS=$'\n' read -ra completions -d '' < <(printf "%q\n" "${completions[@]%%$tab*}")
++
++        # Only consider the completions that match
++        IFS=$'\n' read -ra COMPREPLY -d '' < <(IFS=$'\n'; compgen -W "${completions[*]}" -- "${cur}")
++
++        # compgen looses the escaping so we need to escape all completions again since they will
++        # all be inserted on the command-line.
++        IFS=$'\n' read -ra COMPREPLY -d '' < <(printf "%q\n" "${COMPREPLY[@]}")
++        ;;
++
++    *)
++        # Type: complete (normal completion)
++        __swagger_handle_standard_completion_case
++        ;;
++    esac
++}
++
++__swagger_handle_standard_completion_case() {
++    local tab=$'\t'
++
++    # If there are no completions, we don't need to do anything
++    (( ${#completions[@]} == 0 )) && return 0
++
++    # Short circuit to optimize if we don't have descriptions
++    if [[ "${completions[*]}" != *$tab* ]]; then
++        # First, escape the completions to handle special characters
++        IFS=$'\n' read -ra completions -d '' < <(printf "%q\n" "${completions[@]}")
++        # Only consider the completions that match what the user typed
++        IFS=$'\n' read -ra COMPREPLY -d '' < <(IFS=$'\n'; compgen -W "${completions[*]}" -- "${cur}")
++
++        # compgen looses the escaping so, if there is only a single completion, we need to
++        # escape it again because it will be inserted on the command-line.  If there are multiple
++        # completions, we don't want to escape them because they will be printed in a list
++        # and we don't want to show escape characters in that list.
++        if (( ${#COMPREPLY[@]} == 1 )); then
++            COMPREPLY[0]=$(printf "%q" "${COMPREPLY[0]}")
++        fi
++        return 0
++    fi
++
++    local longest=0
++    local compline
++    # Look for the longest completion so that we can format things nicely
++    while IFS='' read -r compline; do
++        [[ -z $compline ]] && continue
++
++        # Before checking if the completion matches what the user typed,
++        # we need to strip any description and escape the completion to handle special
++        # characters because those escape characters are part of what the user typed.
++        # Don't call "printf" in a sub-shell because it will be much slower
++        # since we are in a loop.
++        printf -v comp "%q" "${compline%%$tab*}" &>/dev/null || comp=$(printf "%q" "${compline%%$tab*}")
++
++        # Only consider the completions that match
++        [[ $comp == "$cur"* ]] || continue
++
++        # The completions matches.  Add it to the list of full completions including
++        # its description.  We don't escape the completion because it may get printed
++        # in a list if there are more than one and we don't want show escape characters
++        # in that list.
++        COMPREPLY+=("$compline")
++
++        # Strip any description before checking the length, and again, don't escape
++        # the completion because this length is only used when printing the completions
++        # in a list and we don't want show escape characters in that list.
++        comp=${compline%%$tab*}
++        if ((${#comp}>longest)); then
++            longest=${#comp}
++        fi
++    done < <(printf "%s\n" "${completions[@]}")
++
++    # If there is a single completion left, remove the description text and escape any special characters
++    if ((${#COMPREPLY[*]} == 1)); then
++        __swagger_debug "COMPREPLY[0]: ${COMPREPLY[0]}"
++        COMPREPLY[0]=$(printf "%q" "${COMPREPLY[0]%%$tab*}")
++        __swagger_debug "Removed description from single completion, which is now: ${COMPREPLY[0]}"
++    else
++        # Format the descriptions
++        __swagger_format_comp_descriptions $longest
++    fi
++}
++
++__swagger_handle_special_char()
++{
++    local comp="$1"
++    local char=$2
++    if [[ "$comp" == *${char}* && "$COMP_WORDBREAKS" == *${char}* ]]; then
++        local word=${comp%"${comp##*${char}}"}
++        local idx=${#COMPREPLY[*]}
++        while ((--idx >= 0)); do
++            COMPREPLY[idx]=${COMPREPLY[idx]#"$word"}
++        done
++    fi
++}
++
++__swagger_format_comp_descriptions()
++{
++    local tab=$'\t'
++    local comp desc maxdesclength
++    local longest=$1
++
++    local i ci
++    for ci in ${!COMPREPLY[*]}; do
++        comp=${COMPREPLY[ci]}
++        # Properly format the description string which follows a tab character if there is one
++        if [[ "$comp" == *$tab* ]]; then
++            __swagger_debug "Original comp: $comp"
++            desc=${comp#*$tab}
++            comp=${comp%%$tab*}
++
++            # $COLUMNS stores the current shell width.
++            # Remove an extra 4 because we add 2 spaces and 2 parentheses.
++            maxdesclength=$(( COLUMNS - longest - 4 ))
++
++            # Make sure we can fit a description of at least 8 characters
++            # if we are to align the descriptions.
++            if ((maxdesclength > 8)); then
++                # Add the proper number of spaces to align the descriptions
++                for ((i = ${#comp} ; i < longest ; i++)); do
++                    comp+=" "
++                done
++            else
++                # Don't pad the descriptions so we can fit more text after the completion
++                maxdesclength=$(( COLUMNS - ${#comp} - 4 ))
++            fi
++
++            # If there is enough space for any description text,
++            # truncate the descriptions that are too long for the shell width
++            if ((maxdesclength > 0)); then
++                if ((${#desc} > maxdesclength)); then
++                    desc=${desc:0:$(( maxdesclength - 1 ))}
++                    desc+="…"
++                fi
++                comp+="  ($desc)"
++            fi
++            COMPREPLY[ci]=$comp
++            __swagger_debug "Final comp: $comp"
++        fi
++    done
++}
++
++__start_swagger()
++{
++    local cur prev words cword split
++
++    COMPREPLY=()
++
++    # Call _init_completion from the bash-completion package
++    # to prepare the arguments properly
++    if declare -F _init_completion >/dev/null 2>&1; then
++        _init_completion -n =: || return
++    else
++        __swagger_init_completion -n =: || return
++    fi
++
++    __swagger_debug
++    __swagger_debug "========= starting completion logic =========="
++    __swagger_debug "cur is ${cur}, words[*] is ${words[*]}, #words[@] is ${#words[@]}, cword is $cword"
++
++    # The user could have moved the cursor backwards on the command-line.
++    # We need to trigger completion from the $cword location, so we need
++    # to truncate the command-line ($words) up to the $cword location.
++    words=("${words[@]:0:$cword+1}")
++    __swagger_debug "Truncated words[*]: ${words[*]},"
++
++    local out directive
++    __swagger_get_completion_results
++    __swagger_process_completion_results
++}
++
++if [[ $(type -t compopt) = "builtin" ]]; then
++    complete -o default -F __start_swagger swagger
++else
++    complete -o default -o nospace -F __start_swagger swagger
++fi
++
++# ex: ts=4 sw=4 et filetype=sh
+diff -ruN base/cmd/swagger/app/completion/swagger.fish src/cmd/swagger/app/completion/swagger.fish
+--- base/cmd/swagger/app/completion/swagger.fish	1970-01-01 01:00:00.000000000 +0100
++++ src/cmd/swagger/app/completion/swagger.fish	2026-12-28 00:54:25.000000000 +0100
+@@ -0,0 +1,239 @@
++# fish completion for swagger                              -*- shell-script -*-
++# SPDX-FileCopyrightText: Copyright 2013-2023 The Cobra Authors
++# SPDX-License-Identifier: Apache-2.0
++#
++# Rendered by hack/completion-scripts with github.com/spf13/cobra v1.10.2. Do not edit.
++
++function __swagger_debug
++    set -l file "$BASH_COMP_DEBUG_FILE"
++    if test -n "$file"
++        echo "$argv" >> $file
++    end
++end
++
++function __swagger_perform_completion
++    __swagger_debug "Starting __swagger_perform_completion"
++
++    # Extract all args except the last one
++    set -l args (commandline -opc)
++    # Extract the last arg and escape it in case it is a space
++    set -l lastArg (string escape -- (commandline -ct))
++
++    __swagger_debug "args: $args"
++    __swagger_debug "last arg: $lastArg"
++
++    # Disable ActiveHelp which is not supported for fish shell
++    set -l requestComp "SWAGGER_ACTIVE_HELP=0 $args[1] __complete $args[2..-1] $lastArg"
++
++    __swagger_debug "Calling $requestComp"
++    set -l results (eval $requestComp 2> /dev/null)
++
++    # Some programs may output extra empty lines after the directive.
++    # Let's ignore them or else it will break completion.
++    # Ref: https://github.com/spf13/cobra/issues/1279
++    for line in $results[-1..1]
++        if test (string trim -- $line) = ""
++            # Found an empty line, remove it
++            set results $results[1..-2]
++        else
++            # Found non-empty line, we have our proper output
++            break
++        end
++    end
++
++    set -l comps $results[1..-2]
++    set -l directiveLine $results[-1]
++
++    # For Fish, when completing a flag with an = (e.g., <program> -n=<TAB>)
++    # completions must be prefixed with the flag
++    set -l flagPrefix (string match -r -- '-.*=' "$lastArg")
++
++    __swagger_debug "Comps: $comps"
++    __swagger_debug "DirectiveLine: $directiveLine"
++    __swagger_debug "flagPrefix: $flagPrefix"
++
++    for comp in $comps
++        printf "%s%s\n" "$flagPrefix" "$comp"
++    end
++
++    printf "%s\n" "$directiveLine"
++end
++
++# this function limits calls to __swagger_perform_completion, by caching the result behind $__swagger_perform_completion_once_result
++function __swagger_perform_completion_once
++    __swagger_debug "Starting __swagger_perform_completion_once"
++
++    if test -n "$__swagger_perform_completion_once_result"
++        __swagger_debug "Seems like a valid result already exists, skipping __swagger_perform_completion"
++        return 0
++    end
++
++    set --global __swagger_perform_completion_once_result (__swagger_perform_completion)
++    if test -z "$__swagger_perform_completion_once_result"
++        __swagger_debug "No completions, probably due to a failure"
++        return 1
++    end
++
++    __swagger_debug "Performed completions and set __swagger_perform_completion_once_result"
++    return 0
++end
++
++# this function is used to clear the $__swagger_perform_completion_once_result variable after completions are run
++function __swagger_clear_perform_completion_once_result
++    __swagger_debug ""
++    __swagger_debug "========= clearing previously set __swagger_perform_completion_once_result variable =========="
++    set --erase __swagger_perform_completion_once_result
++    __swagger_debug "Successfully erased the variable __swagger_perform_completion_once_result"
++end
++
++function __swagger_requires_order_preservation
++    __swagger_debug ""
++    __swagger_debug "========= checking if order preservation is required =========="
++
++    __swagger_perform_completion_once
++    if test -z "$__swagger_perform_completion_once_result"
++        __swagger_debug "Error determining if order preservation is required"
++        return 1
++    end
++
++    set -l directive (string sub --start 2 $__swagger_perform_completion_once_result[-1])
++    __swagger_debug "Directive is: $directive"
++
++    set -l shellCompDirectiveKeepOrder 32
++    set -l keeporder (math (math --scale 0 $directive / $shellCompDirectiveKeepOrder) % 2)
++    __swagger_debug "Keeporder is: $keeporder"
++
++    if test $keeporder -ne 0
++        __swagger_debug "This does require order preservation"
++        return 0
++    end
++
++    __swagger_debug "This doesn't require order preservation"
++    return 1
++end
++
++
++# This function does two things:
++# - Obtain the completions and store them in the global __swagger_comp_results
++# - Return false if file completion should be performed
++function __swagger_prepare_completions
++    __swagger_debug ""
++    __swagger_debug "========= starting completion logic =========="
++
++    # Start fresh
++    set --erase __swagger_comp_results
++
++    __swagger_perform_completion_once
++    __swagger_debug "Completion results: $__swagger_perform_completion_once_result"
++
++    if test -z "$__swagger_perform_completion_once_result"
++        __swagger_debug "No completion, probably due to a failure"
++        # Might as well do file completion, in case it helps
++        return 1
++    end
++
++    set -l directive (string sub --start 2 $__swagger_perform_completion_once_result[-1])
++    set --global __swagger_comp_results $__swagger_perform_completion_once_result[1..-2]
++
++    __swagger_debug "Completions are: $__swagger_comp_results"
++    __swagger_debug "Directive is: $directive"
++
++    set -l shellCompDirectiveError 1
++    set -l shellCompDirectiveNoSpace 2
++    set -l shellCompDirectiveNoFileComp 4
++    set -l shellCompDirectiveFilterFileExt 8
++    set -l shellCompDirectiveFilterDirs 16
++
++    if test -z "$directive"
++        set directive 0
++    end
++
++    set -l compErr (math (math --scale 0 $directive / $shellCompDirectiveError) % 2)
++    if test $compErr -eq 1
++        __swagger_debug "Received error directive: aborting."
++        # Might as well do file completion, in case it helps
++        return 1
++    end
++
++    set -l filefilter (math (math --scale 0 $directive / $shellCompDirectiveFilterFileExt) % 2)
++    set -l dirfilter (math (math --scale 0 $directive / $shellCompDirectiveFilterDirs) % 2)
++    if test $filefilter -eq 1; or test $dirfilter -eq 1
++        __swagger_debug "File extension filtering or directory filtering not supported"
++        # Do full file completion instead
++        return 1
++    end
++
++    set -l nospace (math (math --scale 0 $directive / $shellCompDirectiveNoSpace) % 2)
++    set -l nofiles (math (math --scale 0 $directive / $shellCompDirectiveNoFileComp) % 2)
++
++    __swagger_debug "nospace: $nospace, nofiles: $nofiles"
++
++    # If we want to prevent a space, or if file completion is NOT disabled,
++    # we need to count the number of valid completions.
++    # To do so, we will filter on prefix as the completions we have received
++    # may not already be filtered so as to allow fish to match on different
++    # criteria than the prefix.
++    if test $nospace -ne 0; or test $nofiles -eq 0
++        set -l prefix (commandline -t | string escape --style=regex)
++        __swagger_debug "prefix: $prefix"
++
++        set -l completions (string match -r -- "^$prefix.*" $__swagger_comp_results)
++        set --global __swagger_comp_results $completions
++        __swagger_debug "Filtered completions are: $__swagger_comp_results"
++
++        # Important not to quote the variable for count to work
++        set -l numComps (count $__swagger_comp_results)
++        __swagger_debug "numComps: $numComps"
++
++        if test $numComps -eq 1; and test $nospace -ne 0
++            # We must first split on \t to get rid of the descriptions to be
++            # able to check what the actual completion will be.
++            # We don't need descriptions anyway since there is only a single
++            # real completion which the shell will expand immediately.
++            set -l split (string split --max 1 \t $__swagger_comp_results[1])
++
++            # Fish won't add a space if the completion ends with any
++            # of the following characters: @=/:.,
++            set -l lastChar (string sub -s -1 -- $split)
++            if not string match -r -q "[@=/:.,]" -- "$lastChar"
++                # In other cases, to support the "nospace" directive we trick the shell
++                # by outputting an extra, longer completion.
++                __swagger_debug "Adding second completion to perform nospace directive"
++                set --global __swagger_comp_results $split[1] $split[1].
++                __swagger_debug "Completions are now: $__swagger_comp_results"
++            end
++        end
++
++        if test $numComps -eq 0; and test $nofiles -eq 0
++            # To be consistent with bash and zsh, we only trigger file
++            # completion when there are no other completions
++            __swagger_debug "Requesting file completion"
++            return 1
++        end
++    end
++
++    return 0
++end
++
++# Since Fish completions are only loaded once the user triggers them, we trigger them ourselves
++# so we can properly delete any completions provided by another script.
++# Only do this if the program can be found, or else fish may print some errors; besides,
++# the existing completions will only be loaded if the program can be found.
++if type -q "swagger"
++    # The space after the program name is essential to trigger completion for the program
++    # and not completion of the program name itself.
++    # Also, we use '> /dev/null 2>&1' since '&>' is not supported in older versions of fish.
++    complete --do-complete "swagger " > /dev/null 2>&1
++end
++
++# Remove any pre-existing completions for the program since we will be handling all of them.
++complete -c swagger -e
++
++# this will get called after the two calls below and clear the $__swagger_perform_completion_once_result global
++complete -c swagger -n '__swagger_clear_perform_completion_once_result'
++# The call to __swagger_prepare_completions will setup __swagger_comp_results
++# which provides the program's completion choices.
++# If this doesn't require order preservation, we don't use the -k flag
++complete -c swagger -n 'not __swagger_requires_order_preservation && __swagger_prepare_completions' -f -a '$__swagger_comp_results'
++# otherwise we use the -k flag
++complete -k -c swagger -n '__swagger_requires_order_preservation && __swagger_prepare_completions' -f -a '$__swagger_comp_results'
+diff -ruN base/cmd/swagger/app/completion/swagger.ps1 src/cmd/swagger/app/completion/swagger.ps1
+--- base/cmd/swagger/app/completion/swagger.ps1	1970-01-01 01:00:00.000000000 +0100
++++ src/cmd/swagger/app/completion/swagger.ps1	2026-12-28 00:54:25.000000000 +0100
+@@ -0,0 +1,274 @@
++# powershell completion for swagger                              -*- shell-script -*-
++# SPDX-FileCopyrightText: Copyright 2013-2023 The Cobra Authors
++# SPDX-License-Identifier: Apache-2.0
++#
++# Rendered by hack/completion-scripts with github.com/spf13/cobra v1.10.2. Do not edit.
++
++function __swagger_debug {
++    if ($env:BASH_COMP_DEBUG_FILE) {
++        "$args" | Out-File -Append -FilePath "$env:BASH_COMP_DEBUG_FILE"
++    }
++}
++
++filter __swagger_escapeStringWithSpecialChars {
++    $_ -replace '\s|#|@|\$|;|,|''|\{|\}|\(|\)|"|`|\||<|>|&','`$&'
++}
++
++[scriptblock]${__swaggerCompleterBlock} = {
++    param(
++            $WordToComplete,
++            $CommandAst,
++            $CursorPosition
++        )
++
++    # Get the current command line and convert into a string
++    $Command = $CommandAst.CommandElements
++    $Command = "$Command"
++
++    __swagger_debug ""
++    __swagger_debug "========= starting completion logic =========="
++    __swagger_debug "WordToComplete: $WordToComplete Command: $Command CursorPosition: $CursorPosition"
++
++    # The user could have moved the cursor backwards on the command-line.
++    # We need to trigger completion from the $CursorPosition location, so we need
++    # to truncate the command-line ($Command) up to the $CursorPosition location.
++    # Make sure the $Command is longer then the $CursorPosition before we truncate.
++    # This happens because the $Command does not include the last space.
++    if ($Command.Length -gt $CursorPosition) {
++        $Command=$Command.Substring(0,$CursorPosition)
++    }
++    __swagger_debug "Truncated command: $Command"
++
++    $ShellCompDirectiveError=1
++    $ShellCompDirectiveNoSpace=2
++    $ShellCompDirectiveNoFileComp=4
++    $ShellCompDirectiveFilterFileExt=8
++    $ShellCompDirectiveFilterDirs=16
++    $ShellCompDirectiveKeepOrder=32
++
++    # Prepare the command to request completions for the program.
++    # Split the command at the first space to separate the program and arguments.
++    $Program,$Arguments = $Command.Split(" ",2)
++
++    $RequestComp="$Program __complete $Arguments"
++    __swagger_debug "RequestComp: $RequestComp"
++
++    # we cannot use $WordToComplete because it
++    # has the wrong values if the cursor was moved
++    # so use the last argument
++    if ($WordToComplete -ne "" ) {
++        $WordToComplete = $Arguments.Split(" ")[-1]
++    }
++    __swagger_debug "New WordToComplete: $WordToComplete"
++
++
++    # Check for flag with equal sign
++    $IsEqualFlag = ($WordToComplete -Like "--*=*" )
++    if ( $IsEqualFlag ) {
++        __swagger_debug "Completing equal sign flag"
++        # Remove the flag part
++        $Flag,$WordToComplete = $WordToComplete.Split("=",2)
++    }
++
++    if ( $WordToComplete -eq "" -And ( -Not $IsEqualFlag )) {
++        # If the last parameter is complete (there is a space following it)
++        # We add an extra empty parameter so we can indicate this to the go method.
++        __swagger_debug "Adding extra empty parameter"
++        # PowerShell 7.2+ changed the way how the arguments are passed to executables,
++        # so for pre-7.2 or when Legacy argument passing is enabled we need to use
++        # `"`" to pass an empty argument, a "" or '' does not work!!!
++        if ($PSVersionTable.PsVersion -lt [version]'7.2.0' -or
++            ($PSVersionTable.PsVersion -lt [version]'7.3.0' -and -not [ExperimentalFeature]::IsEnabled("PSNativeCommandArgumentPassing")) -or
++            (($PSVersionTable.PsVersion -ge [version]'7.3.0' -or [ExperimentalFeature]::IsEnabled("PSNativeCommandArgumentPassing")) -and
++              $PSNativeCommandArgumentPassing -eq 'Legacy')) {
++             $RequestComp="$RequestComp" + ' `"`"'
++        } else {
++             $RequestComp="$RequestComp" + ' ""'
++        }
++    }
++
++    __swagger_debug "Calling $RequestComp"
++    # First disable ActiveHelp which is not supported for Powershell
++    ${env:SWAGGER_ACTIVE_HELP}=0
++
++    #call the command store the output in $out and redirect stderr and stdout to null
++    # $Out is an array contains each line per element
++    Invoke-Expression -OutVariable out "$RequestComp" 2>&1 | Out-Null
++
++    # get directive from last line
++    [int]$Directive = $Out[-1].TrimStart(':')
++    if ($Directive -eq "") {
++        # There is no directive specified
++        $Directive = 0
++    }
++    __swagger_debug "The completion directive is: $Directive"
++
++    # remove directive (last element) from out
++    $Out = $Out | Where-Object { $_ -ne $Out[-1] }
++    __swagger_debug "The completions are: $Out"
++
++    if (($Directive -band $ShellCompDirectiveError) -ne 0 ) {
++        # Error code.  No completion.
++        __swagger_debug "Received error from custom completion go code"
++        return
++    }
++
++    $Longest = 0
++    [Array]$Values = $Out | ForEach-Object {
++        #Split the output in name and description
++        $Name, $Description = $_.Split("`t",2)
++        __swagger_debug "Name: $Name Description: $Description"
++
++        # Look for the longest completion so that we can format things nicely
++        if ($Longest -lt $Name.Length) {
++            $Longest = $Name.Length
++        }
++
++        # Set the description to a one space string if there is none set.
++        # This is needed because the CompletionResult does not accept an empty string as argument
++        if (-Not $Description) {
++            $Description = " "
++        }
++        New-Object -TypeName PSCustomObject -Property @{
++            Name = "$Name"
++            Description = "$Description"
++        }
++    }
++
++
++    $Space = " "
++    if (($Directive -band $ShellCompDirectiveNoSpace) -ne 0 ) {
++        # remove the space here
++        __swagger_debug "ShellCompDirectiveNoSpace is called"
++        $Space = ""
++    }
++
++    if ((($Directive -band $ShellCompDirectiveFilterFileExt) -ne 0 ) -or
++       (($Directive -band $ShellCompDirectiveFilterDirs) -ne 0 ))  {
++        __swagger_debug "ShellCompDirectiveFilterFileExt ShellCompDirectiveFilterDirs are not supported"
++
++        # return here to prevent the completion of the extensions
++        return
++    }
++
++    $Values = $Values | Where-Object {
++        # filter the result
++        $_.Name -like "$WordToComplete*"
++
++        # Join the flag back if we have an equal sign flag
++        if ( $IsEqualFlag ) {
++            __swagger_debug "Join the equal sign flag back to the completion value"
++            $_.Name = $Flag + "=" + $_.Name
++        }
++    }
++
++    # we sort the values in ascending order by name if keep order isn't passed
++    if (($Directive -band $ShellCompDirectiveKeepOrder) -eq 0 ) {
++        $Values = $Values | Sort-Object -Property Name
++    }
++
++    if (($Directive -band $ShellCompDirectiveNoFileComp) -ne 0 ) {
++        __swagger_debug "ShellCompDirectiveNoFileComp is called"
++
++        if ($Values.Length -eq 0) {
++            # Just print an empty string here so the
++            # shell does not start to complete paths.
++            # We cannot use CompletionResult here because
++            # it does not accept an empty string as argument.
++            ""
++            return
++        }
++    }
++
++    # Get the current mode
++    $Mode = (Get-PSReadLineKeyHandler | Where-Object {$_.Key -eq "Tab" }).Function
++    __swagger_debug "Mode: $Mode"
++
++    $Values | ForEach-Object {
++
++        # store temporary because switch will overwrite $_
++        $comp = $_
++
++        # PowerShell supports three different completion modes
++        # - TabCompleteNext (default windows style - on each key press the next option is displayed)
++        # - Complete (works like bash)
++        # - MenuComplete (works like zsh)
++        # You set the mode with Set-PSReadLineKeyHandler -Key Tab -Function <mode>
++
++        # CompletionResult Arguments:
++        # 1) CompletionText text to be used as the auto completion result
++        # 2) ListItemText   text to be displayed in the suggestion list
++        # 3) ResultType     type of completion result
++        # 4) ToolTip        text for the tooltip with details about the object
++
++        switch ($Mode) {
++
++            # bash like
++            "Complete" {
++
++                if ($Values.Length -eq 1) {
++                    __swagger_debug "Only one completion left"
++
++                    # insert space after value
++                    $CompletionText = $($comp.Name | __swagger_escapeStringWithSpecialChars) + $Space
++                    if ($ExecutionContext.SessionState.LanguageMode -eq "FullLanguage"){
++                        [System.Management.Automation.CompletionResult]::new($CompletionText, "$($comp.Name)", 'ParameterValue', "$($comp.Description)")
++                    } else {
++                        $CompletionText
++                    }
++
++                } else {
++                    # Add the proper number of spaces to align the descriptions
++                    while($comp.Name.Length -lt $Longest) {
++                        $comp.Name = $comp.Name + " "
++                    }
++
++                    # Check for empty description and only add parentheses if needed
++                    if ($($comp.Description) -eq " " ) {
++                        $Description = ""
++                    } else {
++                        $Description = "  ($($comp.Description))"
++                    }
++
++                    $CompletionText = "$($comp.Name)$Description"
++                    if ($ExecutionContext.SessionState.LanguageMode -eq "FullLanguage"){
++                        [System.Management.Automation.CompletionResult]::new($CompletionText, "$($comp.Name)$Description", 'ParameterValue', "$($comp.Description)")
++                    } else {
++                        $CompletionText
++                    }
++                }
++             }
++
++            # zsh like
++            "MenuComplete" {
++                # insert space after value
++                # MenuComplete will automatically show the ToolTip of
++                # the highlighted value at the bottom of the suggestions.
++
++                $CompletionText = $($comp.Name | __swagger_escapeStringWithSpecialChars) + $Space
++                if ($ExecutionContext.SessionState.LanguageMode -eq "FullLanguage"){
++                    [System.Management.Automation.CompletionResult]::new($CompletionText, "$($comp.Name)", 'ParameterValue', "$($comp.Description)")
++                } else {
++                    $CompletionText
++                }
++            }
++
++            # TabCompleteNext and in case we get something unknown
++            Default {
++                # Like MenuComplete but we don't want to add a space here because
++                # the user need to press space anyway to get the completion.
++                # Description will not be shown because that's not possible with TabCompleteNext
++
++                $CompletionText = $($comp.Name | __swagger_escapeStringWithSpecialChars)
++                if ($ExecutionContext.SessionState.LanguageMode -eq "FullLanguage"){
++                    [System.Management.Automation.CompletionResult]::new($CompletionText, "$($comp.Name)", 'ParameterValue', "$($comp.Description)")
++                } else {
++                    $CompletionText
++                }
++            }
++        }
++
++    }
++}
++
++Register-ArgumentCompleter -CommandName 'swagger' -ScriptBlock ${__swaggerCompleterBlock}
+diff -ruN base/cmd/swagger/app/completion/swagger.zsh src/cmd/swagger/app/completion/swagger.zsh
+--- base/cmd/swagger/app/completion/swagger.zsh	1970-01-01 01:00:00.000000000 +0100
++++ src/cmd/swagger/app/completion/swagger.zsh	2026-12-28 00:54:25.000000000 +0100
+@@ -0,0 +1,216 @@
++#compdef swagger
++# SPDX-FileCopyrightText: Copyright 2013-2023 The Cobra Authors
++# SPDX-License-Identifier: Apache-2.0
++#
++# Rendered by hack/completion-scripts with github.com/spf13/cobra v1.10.2. Do not edit.
++compdef _swagger swagger
++
++# zsh completion for swagger                              -*- shell-script -*-
++
++__swagger_debug()
++{
++    local file="$BASH_COMP_DEBUG_FILE"
++    if [[ -n ${file} ]]; then
++        echo "$*" >> "${file}"
++    fi
++}
++
++_swagger()
++{
++    local shellCompDirectiveError=1
++    local shellCompDirectiveNoSpace=2
++    local shellCompDirectiveNoFileComp=4
++    local shellCompDirectiveFilterFileExt=8
++    local shellCompDirectiveFilterDirs=16
++    local shellCompDirectiveKeepOrder=32
++
++    local lastParam lastChar flagPrefix requestComp out directive comp lastComp noSpace keepOrder
++    local -a completions
++
++    __swagger_debug "\n========= starting completion logic =========="
++    __swagger_debug "CURRENT: ${CURRENT}, words[*]: ${words[*]}"
++
++    # The user could have moved the cursor backwards on the command-line.
++    # We need to trigger completion from the $CURRENT location, so we need
++    # to truncate the command-line ($words) up to the $CURRENT location.
++    # (We cannot use $CURSOR as its value does not work when a command is an alias.)
++    words=("${=words[1,CURRENT]}")
++    __swagger_debug "Truncated words[*]: ${words[*]},"
++
++    lastParam=${words[-1]}
++    lastChar=${lastParam[-1]}
++    __swagger_debug "lastParam: ${lastParam}, lastChar: ${lastChar}"
++
++    # For zsh, when completing a flag with an = (e.g., swagger -n=<TAB>)
++    # completions must be prefixed with the flag
++    setopt local_options BASH_REMATCH
++    if [[ "${lastParam}" =~ '-.*=' ]]; then
++        # We are dealing with a flag with an =
++        flagPrefix="-P ${BASH_REMATCH}"
++    fi
++
++    # Prepare the command to obtain completions
++    requestComp="${words[1]} __complete ${words[2,-1]}"
++    if [ "${lastChar}" = "" ]; then
++        # If the last parameter is complete (there is a space following it)
++        # We add an extra empty parameter so we can indicate this to the go completion code.
++        __swagger_debug "Adding extra empty parameter"
++        requestComp="${requestComp} \"\""
++    fi
++
++    __swagger_debug "About to call: eval ${requestComp}"
++
++    # Use eval to handle any environment variables and such
++    out=$(eval ${requestComp} 2>/dev/null)
++    __swagger_debug "completion output: ${out}"
++
++    # Extract the directive integer following a : from the last line
++    local lastLine
++    while IFS='\n' read -r line; do
++        lastLine=${line}
++    done < <(printf "%s\n" "${out[@]}")
++    __swagger_debug "last line: ${lastLine}"
++
++    if [ "${lastLine[1]}" = : ]; then
++        directive=${lastLine[2,-1]}
++        # Remove the directive including the : and the newline
++        local suffix
++        (( suffix=${#lastLine}+2))
++        out=${out[1,-$suffix]}
++    else
++        # There is no directive specified.  Leave $out as is.
++        __swagger_debug "No directive found.  Setting do default"
++        directive=0
++    fi
++
++    __swagger_debug "directive: ${directive}"
++    __swagger_debug "completions: ${out}"
++    __swagger_debug "flagPrefix: ${flagPrefix}"
++
++    if [ $((directive & shellCompDirectiveError)) -ne 0 ]; then
++        __swagger_debug "Completion received error. Ignoring completions."
++        return
++    fi
++
++    local activeHelpMarker="_activeHelp_ "
++    local endIndex=${#activeHelpMarker}
++    local startIndex=$((${#activeHelpMarker}+1))
++    local hasActiveHelp=0
++    while IFS='\n' read -r comp; do
++        # Check if this is an activeHelp statement (i.e., prefixed with $activeHelpMarker)
++        if [ "${comp[1,$endIndex]}" = "$activeHelpMarker" ];then
++            __swagger_debug "ActiveHelp found: $comp"
++            comp="${comp[$startIndex,-1]}"
++            if [ -n "$comp" ]; then
++                compadd -x "${comp}"
++                __swagger_debug "ActiveHelp will need delimiter"
++                hasActiveHelp=1
++            fi
++
++            continue
++        fi
++
++        if [ -n "$comp" ]; then
++            # If requested, completions are returned with a description.
++            # The description is preceded by a TAB character.
++            # For zsh's _describe, we need to use a : instead of a TAB.
++            # We first need to escape any : as part of the completion itself.
++            comp=${comp//:/\\:}
++
++            local tab="$(printf '\t')"
++            comp=${comp//$tab/:}
++
++            __swagger_debug "Adding completion: ${comp}"
++            completions+=${comp}
++            lastComp=$comp
++        fi
++    done < <(printf "%s\n" "${out[@]}")
++
++    # Add a delimiter after the activeHelp statements, but only if:
++    # - there are completions following the activeHelp statements, or
++    # - file completion will be performed (so there will be choices after the activeHelp)
++    if [ $hasActiveHelp -eq 1 ]; then
++        if [ ${#completions} -ne 0 ] || [ $((directive & shellCompDirectiveNoFileComp)) -eq 0 ]; then
++            __swagger_debug "Adding activeHelp delimiter"
++            compadd -x "--"
++            hasActiveHelp=0
++        fi
++    fi
++
++    if [ $((directive & shellCompDirectiveNoSpace)) -ne 0 ]; then
++        __swagger_debug "Activating nospace."
++        noSpace="-S ''"
++    fi
++
++    if [ $((directive & shellCompDirectiveKeepOrder)) -ne 0 ]; then
++        __swagger_debug "Activating keep order."
++        keepOrder="-V"
++    fi
++
++    if [ $((directive & shellCompDirectiveFilterFileExt)) -ne 0 ]; then
++        # File extension filtering
++        local filteringCmd
++        filteringCmd='_files'
++        for filter in ${completions[@]}; do
++            if [ ${filter[1]} != '*' ]; then
++                # zsh requires a glob pattern to do file filtering
++                filter="\*.$filter"
++            fi
++            filteringCmd+=" -g $filter"
++        done
++        filteringCmd+=" ${flagPrefix}"
++
++        __swagger_debug "File filtering command: $filteringCmd"
++        _arguments '*:filename:'"$filteringCmd"
++    elif [ $((directive & shellCompDirectiveFilterDirs)) -ne 0 ]; then
++        # File completion for directories only
++        local subdir
++        subdir="${completions[1]}"
++        if [ -n "$subdir" ]; then
++            __swagger_debug "Listing directories in $subdir"
++            pushd "${subdir}" >/dev/null 2>&1
++        else
++            __swagger_debug "Listing directories in ."
++        fi
++
++        local result
++        _arguments '*:dirname:_files -/'" ${flagPrefix}"
++        result=$?
++        if [ -n "$subdir" ]; then
++            popd >/dev/null 2>&1
++        fi
++        return $result
++    else
++        __swagger_debug "Calling _describe"
++        if eval _describe $keepOrder "completions" completions $flagPrefix $noSpace; then
++            __swagger_debug "_describe found some completions"
++
++            # Return the success of having called _describe
++            return 0
++        else
++            __swagger_debug "_describe did not find completions."
++            __swagger_debug "Checking if we should do file completion."
++            if [ $((directive & shellCompDirectiveNoFileComp)) -ne 0 ]; then
++                __swagger_debug "deactivating file completion"
++
++                # We must return an error code here to let zsh know that there were no
++                # completions found by _describe; this is what will trigger other
++                # matching algorithms to attempt to find completions.
++                # For example zsh can match letters in the middle of words.
++                return 1
++            else
++                # Perform file completion
++                __swagger_debug "Activating file completion"
++
++                # We must return the result of this command, so it must be the
++                # last command, or else we must store its result to return it.
++                _arguments '*:filename:_files'" ${flagPrefix}"
++            fi
++        fi
++    fi
++}
++
++# don't run the completion function when being source-ed or eval-ed
++if [ "$funcstack[1]" = "_swagger" ]; then
++    _swagger
++fi
+diff -ruN base/cmd/swagger/app/completion.go src/cmd/swagger/app/completion.go
+--- base/cmd/swagger/app/completion.go	1970-01-01 01:00:00.000000000 +0100
++++ src/cmd/swagger/app/completion.go	2026-12-28 01:04:21.409460721 +0100
+@@ -0,0 +1,330 @@
++// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
++// SPDX-License-Identifier: Apache-2.0
++
++package app
++
++import (
++	"embed"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"runtime"
++	"slices"
++	"strconv"
++	"strings"
++	"unicode"
++
++	flags "github.com/jessevdk/go-flags"
++)
++
++// Shell completion works in two ways:
++//
++//   - the scripts printed by "swagger completion" call "swagger __complete", following the
++//     protocol of github.com/spf13/cobra (the scripts are rendered by hack/completion-scripts);
++//   - bash may run swagger itself with "complete -C swagger swagger", which sets COMP_LINE.
++//
++// Both answer with the completions of the go-flags parser.
++
++const (
++	// goFlagsCompletion is the environment variable that switches a go-flags parser to completion.
++	goFlagsCompletion = "GO_FLAGS_COMPLETION"
++
++	// completeRequest and completeNoDescRequest are the hidden commands that the completion
++	// scripts call, with the words of the command line. The last word is the one to complete.
++	completeRequest       = "__complete"
++	completeNoDescRequest = "__completeNoDesc"
++
++	shellPowerShell = "powershell"
++)
++
++//go:embed completion/swagger.bash completion/swagger.zsh completion/swagger.fish completion/swagger.ps1
++var completionScripts embed.FS
++
++// shellScripts maps each supported shell to its completion script.
++var shellScripts = map[string]string{ //nolint:gochecknoglobals // static table
++	"bash":          "completion/swagger.bash",
++	"zsh":           "completion/swagger.zsh",
++	"fish":          "completion/swagger.fish",
++	shellPowerShell: "completion/swagger.ps1",
++}
++
++func supportedShells() []string {
++	shells := make([]string, 0, len(shellScripts))
++	for shell := range shellScripts {
++		shells = append(shells, shell)
++	}
++	slices.Sort(shells)
++
++	return shells
++}
++
++// completions returns the go-flags completions of args.
++func completions(parser *flags.Parser, args []string) ([]flags.Completion, error) {
++	if err := os.Setenv(goFlagsCompletion, "1"); err != nil {
++		return nil, err
++	}
++
++	var items []flags.Completion
++	parser.CompletionHandler = func(completed []flags.Completion) {
++		items = completed
++	}
++
++	if _, err := parser.ParseArgs(args); err != nil {
++		return nil, err
++	}
++
++	if len(args) > 0 {
++		dashOptions(items, args[len(args)-1])
++	}
++
++	return items, nil
++}
++
++// dashOptions writes the options in items with dashes when word, the word to complete, starts with a dash.
++//
++// On Windows, go-flags completes "--wa" to "/watch".
++func dashOptions(items []flags.Completion, word string) {
++	if !strings.HasPrefix(word, "-") {
++		return
++	}
++
++	for i, item := range items {
++		name, isSlash := strings.CutPrefix(item.Item, "/")
++		switch {
++		case !isSlash:
++			continue
++		case len(name) == 1:
++			items[i].Item = "-" + name
++		default:
++			items[i].Item = "--" + name
++		}
++	}
++}
++
++// completeScriptRequest answers a request of a completion script: one completion per line, with
++// a description after a tab unless noDesc is set, then the directive ":0".
++//
++// Directive 0 lets the shell complete file names when there is no completion. When all the
++// completions are file names, it returns none: the shell completes files better (directories,
++// quoting).
++func completeScriptRequest(parser *flags.Parser, args []string, noDesc bool, w io.Writer) error {
++	items, err := completions(parser, args)
++	if err != nil {
++		return err
++	}
++
++	if !allFiles(items) {
++		for _, item := range items {
++			line := item.Item
++			if desc, _, _ := strings.Cut(item.Description, "\n"); desc != "" && !noDesc {
++				line += "\t" + desc
++			}
++			if _, werr := fmt.Fprintln(w, line); werr != nil {
++				return werr
++			}
++		}
++	}
++
++	_, err = fmt.Fprintln(w, ":0")
++
++	return err
++}
++
++func allFiles(items []flags.Completion) bool {
++	if len(items) == 0 {
++		return false
++	}
++
++	for _, item := range items {
++		if _, err := os.Stat(item.Item); err != nil {
++			return false
++		}
++	}
++
++	return true
++}
++
++// bashCompletionArgs returns the words to complete when bash runs swagger for completion, as set
++// up with "complete -C" (see docs/doc-site/usage/cli_helpers.md).
++//
++// Bash then sets COMP_LINE (the command line) and COMP_POINT (the cursor position in it). The
++// words are those of COMP_LINE up to the cursor, without the program name. The last word is the
++// one to complete: it is empty when the cursor follows a space.
++//
++// It returns false when COMP_LINE is not set, and when GO_FLAGS_COMPLETION is set (go-flags
++// completion requested directly).
++func bashCompletionArgs(getenv func(string) string) ([]string, bool) {
++	line := getenv("COMP_LINE")
++	if line == "" || getenv(goFlagsCompletion) != "" {
++		return nil, false
++	}
++
++	if point, err := strconv.Atoi(getenv("COMP_POINT")); err == nil && point >= 0 && point < len(line) {
++		line = line[:point]
++	}
++
++	words := strings.Fields(line)
++	if len(words) == 0 {
++		return nil, false
++	}
++
++	args := words[1:]
++	if r := []rune(line); unicode.IsSpace(r[len(r)-1]) {
++		args = append(args, "")
++	}
++
++	return args, true
++}
++
++// completeBashCommand prints to w the completions of args, one per line, as bash expects from
++// "complete -C".
++//
++// When all the completions are file names, it prints none: with "-o default", bash then
++// completes file names itself.
++func completeBashCommand(parser *flags.Parser, args []string, w io.Writer) error {
++	items, err := completions(parser, args)
++	if err != nil || allFiles(items) {
++		return err
++	}
++
++	for _, item := range items {
++		if _, err := fmt.Fprintln(w, item.Item); err != nil {
++			return err
++		}
++	}
++
++	return nil
++}
++
++// shellName is the shell argument of "swagger completion". It completes to the supported shells.
++type shellName string
++
++func (shellName) Complete(match string) []flags.Completion {
++	var items []flags.Completion
++	for _, shell := range supportedShells() {
++		if strings.HasPrefix(shell, match) {
++			items = append(items, flags.Completion{Item: shell})
++		}
++	}
++
++	return items
++}
++
++// completionCommand prints the completion script of a shell.
++type completionCommand struct {
++	NoDescriptions bool `description:"complete without descriptions" long:"no-descriptions"`
++
++	Args struct {
++		Shell shellName `description:"bash, zsh, fish or powershell (default: the shell named by $SHELL)" positional-arg-name:"shell"`
++	} `positional-args:"yes"`
++
++	out    io.Writer
++	getenv func(string) string
++}
++
++//nolint:dupword // the help text holds the command "complete -o default -C swagger swagger"
++const completionLongDescription = `Print the shell completion script for swagger.
++
++With no shell, the command uses the name of the shell in $SHELL (powershell on Windows when $SHELL is not set). $SHELL is your login shell: name the shell in your startup files.
++
++Bash: add this line to ~/.bashrc:
++source <(swagger completion bash)
++
++Or write the script where the bash-completion package loads it:
++swagger completion bash > ~/.local/share/bash-completion/completions/swagger
++
++Or let bash run swagger to complete, without a script and without descriptions:
++complete -o default -C swagger swagger
++
++Zsh: add this line to ~/.zshrc, after compinit:
++source <(swagger completion zsh)
++
++Or write the script as _swagger in a directory of $fpath:
++swagger completion zsh > "${fpath[1]}/_swagger"
++
++Fish:
++swagger completion fish > ~/.config/fish/completions/swagger.fish
++
++PowerShell: add this line to your profile:
++swagger completion powershell | Out-String | Invoke-Expression
++
++Start a new shell for the setup to take effect.`
++
++// Execute prints the script.
++func (c *completionCommand) Execute(_ []string) error {
++	shell := string(c.Args.Shell)
++	if shell == "" {
++		detected, err := detectShell(c.getenvOrDefault())
++		if err != nil {
++			return err
++		}
++		shell = detected
++	}
++
++	script, err := completionScript(shell, c.NoDescriptions)
++	if err != nil {
++		return err
++	}
++
++	out := c.out
++	if out == nil {
++		out = os.Stdout
++	}
++	_, err = io.WriteString(out, script)
++
++	return err
++}
++
++func (c *completionCommand) getenvOrDefault() func(string) string {
++	if c.getenv != nil {
++		return c.getenv
++	}
++
++	return os.Getenv
++}
++
++// completionScript returns the completion script of shell.
++//
++// Without descriptions, the script calls "__completeNoDesc" instead of "__complete".
++func completionScript(shell string, noDesc bool) (string, error) {
++	pth, ok := shellScripts[shell]
++	if !ok {
++		return "", fmt.Errorf("unsupported shell %q: use one of %s", shell, strings.Join(supportedShells(), ", "))
++	}
++
++	b, err := completionScripts.ReadFile(pth)
++	if err != nil {
++		return "", err
++	}
++
++	script := string(b)
++	if noDesc {
++		script = strings.Replace(script, " "+completeRequest+" ", " "+completeNoDescRequest+" ", 1)
++	}
++
++	return script, nil
++}
++
++// detectShell returns the supported shell that $SHELL names.
++func detectShell(getenv func(string) string) (string, error) {
++	shellPath := getenv("SHELL")
++	if shellPath == "" {
++		if runtime.GOOS == "windows" {
++			return shellPowerShell, nil
++		}
++
++		return "", errors.New("$SHELL is not set: name the shell, one of " + strings.Join(supportedShells(), ", "))
++	}
++
++	shell := strings.TrimSuffix(filepath.Base(shellPath), ".exe")
++	if shell == "pwsh" {
++		shell = shellPowerShell
++	}
++	if _, ok := shellScripts[shell]; !ok {
++		return "", fmt.Errorf("unsupported shell %q in $SHELL: name the shell, one of %s", shell, strings.Join(supportedShells(), ", "))
++	}
++
++	return shell, nil
++}
+diff -ruN base/cmd/swagger/app/doc.go src/cmd/swagger/app/doc.go
+--- base/cmd/swagger/app/doc.go	1970-01-01 01:00:00.000000000 +0100
++++ src/cmd/swagger/app/doc.go	2026-12-28 01:04:21.409460721 +0100
+@@ -0,0 +1,190 @@
++// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
++// SPDX-License-Identifier: Apache-2.0
++
++// Command swagger is a CLI tool to work with Swagger specifications.
++package app
++
++import (
++	"cmp"
++	"fmt"
++	"iter"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++
++	flags "github.com/jessevdk/go-flags"
++)
++
++type docCommand struct {
++	Destination string `default:"./docs"                                                description:"Output destination folder"                        long:"dest"  short:"d"`
++	Width       uint16 `default:"132"                                                   description:"Desired width in columns of the formatted output" long:"width" short:"w"`
++	Include     bool   `description:"Adds a hugo shortcode include line after the help" long:"include-shortcode"                                       short:"i"`
++	parser      *flags.Parser
++}
++
++func (d *docCommand) Execute(_ []string) error {
++	return d.gendoc()
++}
++
++func (d *docCommand) gendoc() (err error) {
++	if d.Destination == "" {
++		const defaultFolder = "docs"
++		d.Destination = defaultFolder
++	}
++
++	const writableMode = 0o755
++	if err = os.MkdirAll(d.Destination, writableMode); err != nil {
++		return err
++	}
++
++	for documented := range documentCLI(d.parser) {
++		if err = d.documentCommand(documented); err != nil {
++			return err
++		}
++	}
++
++	return nil
++}
++
++func (d *docCommand) documentCommand(documented doc) (err error) {
++	file, err := os.Create(filepath.Join(d.Destination, documented.Target))
++	if err != nil {
++		return err
++	}
++	defer func() {
++		_ = file.Close()
++	}()
++
++	stdout := os.Stdout
++	stderr := os.Stderr
++
++	// front matter
++	fmt.Fprintln(file, "---")
++	fmt.Fprintf(file, "title: %q\n", documented.Title)
++	fmt.Fprintf(file, "description: %q\n", documented.Description)
++	fmt.Fprintf(file, "weight: %d\n", documented.Index)
++	fmt.Fprintln(file, "---")
++	fmt.Fprintln(file, "")
++
++	// markdown formatting
++	fmt.Fprintf(file, "## %s\n", documented.Title)
++	fmt.Fprintln(file, "")
++	fmt.Fprintln(file, "```cmd")
++
++	// go-flags formats a help message by polling the width of the stdin terminal: we give it a pseudo-tty, sized at 132 cols.
++	const (
++		defaultTermWidth = 132
++		builtinTermWidth = 80
++	)
++	if d.Width < builtinTermWidth {
++		d.Width = defaultTermWidth
++	}
++	restore, err := setTermsize(d.Width)
++	if err != nil {
++		return err
++	}
++	defer restore()
++
++	// go-flags writes help messages to stdout: redirecting here
++	defer func() {
++		os.Stdout = stdout
++		os.Stderr = stderr
++	}()
++
++	os.Stdout = file
++	os.Stderr = file
++
++	// run the command with --help flag; swallow the error systematically returned by go-flag on --help
++	_ = run(d.parser, documented.Args)
++
++	fmt.Fprintln(file, "```")
++	if d.Include {
++		fmt.Fprintln(file, "")
++		stem := fileStem(documented.Target)
++		fmt.Fprintf(file, `{{%% include file="%s_include.md" %%}}`, stem)
++		fmt.Fprintf(file, "\n")
++	}
++
++	return nil
++}
++
++func fileStem(name string) string {
++	ext := filepath.Ext(name)
++
++	return strings.TrimSuffix(name, ext)
++}
++
++type doc struct {
++	Title       string
++	Description string
++	Target      string
++	Args        []string
++	Index       int // the index in the tree of commands: used to weight the produced pages
++}
++
++// documentCLI yields an iterator over the tree of commands and their subcommands.
++func documentCLI(parser *flags.Parser) iter.Seq[doc] {
++	return func(yield func(doc) bool) {
++		i := 1
++		rootDoc := doc{
++			Title:       "All commands",
++			Description: "All swagger commands",
++			Index:       i,
++			Target:      "commands.md",
++			Args:        []string{"--help"},
++		}
++		if !yield(rootDoc) {
++			return
++		}
++
++		i++
++		for cmdDoc := range documentCommands([]string{}, &i, parser.Commands()) {
++			if !yield(cmdDoc) {
++				return
++			}
++		}
++	}
++}
++
++func documentCommands(parents []string, index *int, commands []*flags.Command) iter.Seq[doc] {
++	var prefix, parent string
++	if len(parents) > 0 {
++		prefix = strings.Join(parents, "_") + "_"
++		parent = strings.Join(parents, " ") + " "
++	}
++	slices.SortStableFunc(commands, func(a, b *flags.Command) int {
++		return cmp.Compare(a.Name, b.Name)
++	})
++
++	return func(yield func(doc) bool) {
++		for _, cmd := range commands {
++			const addedArgs = 2
++			args := make([]string, 0, len(parents)+addedArgs)
++			args = append(args, parents...)
++			args = append(args, cmd.Name, "--help")
++
++			cmdDoc := doc{
++				Title:       parent + cmd.Name,
++				Description: cmd.ShortDescription,
++				Target:      prefix + cmd.Name + ".md",
++				Args:        args,
++				Index:       *index,
++			}
++			if !yield(cmdDoc) {
++				return
++			}
++			*index++
++
++			children := slices.Clone(parents)
++			children = slices.Grow(children, 1)
++			children = append(children, cmd.Name)
++			for subCmd := range documentCommands(children, index, cmd.Commands()) {
++				if !yield(subCmd) {
++					return
++				}
++				*index++
++			}
++		}
++	}
++}
+diff -ruN base/cmd/swagger/app/doc_others.go src/cmd/swagger/app/doc_others.go
+--- base/cmd/swagger/app/doc_others.go	1970-01-01 01:00:00.000000000 +0100
++++ src/cmd/swagger/app/doc_others.go	2026-12-28 01:04:21.409460721 +0100
+@@ -0,0 +1,10 @@
++//go:build !unix
++
++// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
++// SPDX-License-Identifier: Apache-2.0
++
++package app
++
++func setTermsize(cols uint16) (restore func(), err error) {
++	return func() {}, nil // noop on windows
++}
+diff -ruN base/cmd/swagger/app/doc_unix.go src/cmd/swagger/app/doc_unix.go
+--- base/cmd/swagger/app/doc_unix.go	1970-01-01 01:00:00.000000000 +0100
++++ src/cmd/swagger/app/doc_unix.go	2026-12-28 01:04:21.409460721 +0100
+@@ -0,0 +1,44 @@
++//go:build unix
++
++// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
++// SPDX-License-Identifier: Apache-2.0
++
++package app
++
++import (
++	"syscall"
++
++	"github.com/creack/pty"
++	"golang.org/x/sys/unix"
++)
++
++func setTermsize(cols uint16) (restore func(), err error) {
++	master, slave, err := pty.Open()
++	if err != nil {
++		return nil, err
++	}
++
++	const termRows uint16 = 80
++	size := &pty.Winsize{Rows: termRows, Cols: cols, X: 0, Y: 0}
++	err = pty.Setsize(slave, size)
++	if err != nil {
++		return nil, err
++	}
++
++	stdin, err := unix.Dup(syscall.Stdin)
++	if err != nil {
++		return nil, err
++	}
++
++	if err = unix.Dup2(int(slave.Fd()), syscall.Stdin); err != nil {
++		return nil, err
++	}
++
++	return func() {
++		// close pseudo-tty machinery
++		_ = slave.Close()
++		_ = master.Close()
++		// restore stdin
++		_ = unix.Dup2(stdin, syscall.Stdin)
++	}, nil
++}
+diff -ruN base/cmd/swagger/app/swagger.go src/cmd/swagger/app/swagger.go
+--- base/cmd/swagger/app/swagger.go	1970-01-01 01:00:00.000000000 +0100
++++ src/cmd/swagger/app/swagger.go	2026-12-28 01:04:21.425460990 +0100
+@@ -0,0 +1,237 @@
++// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
++// SPDX-License-Identifier: Apache-2.0
++
++package app
++
++import (
++	"errors"
++	"fmt"
++	"io"
++	"log"
++	"os"
++
++	flags "github.com/jessevdk/go-flags"
++
++	"github.com/go-swagger/go-swagger/cmd/swagger/commands"
++	"github.com/go-swagger/go-swagger/cmd/swagger/commands/generate"
++	"github.com/go-swagger/go-swagger/cmd/swagger/internal/diag"
++)
++
++var opts struct {
++	// General options applicable to all commands
++	Quiet   func()       `description:"silence logs"          long:"quiet"      short:"q"`
++	LogFile func(string) `description:"redirect logs to file" long:"log-output" value-name:"LOG-FILE"`
++	// Version bool `long:"version" short:"v" description:"print the version of the command"`
++}
++
++// Main runs the swagger command line.
++func Main() {
++	var doc docCommand
++	parser, err := register(&doc)
++	if err != nil {
++		log.Fatal(err)
++	}
++
++	clone, err := register(&doc)
++	if err != nil {
++		log.Fatal(err)
++	}
++	doc.parser = clone
++
++	if len(os.Args) > 1 && (os.Args[1] == completeRequest || os.Args[1] == completeNoDescRequest) {
++		if err = completeScriptRequest(parser, os.Args[2:], os.Args[1] == completeNoDescRequest, os.Stdout); err != nil {
++			os.Exit(1)
++		}
++
++		return
++	}
++
++	if args, ok := bashCompletionArgs(os.Getenv); ok {
++		if err = completeBashCommand(parser, args, os.Stdout); err != nil {
++			os.Exit(1)
++		}
++
++		return
++	}
++
++	if err = run(parser, os.Args[1:]); err != nil {
++		os.Exit(1)
++	}
++}
++
++// printError prints err as go-flags does with its PrintErrors option: help on stdout, other errors on stderr. It
++// skips an error that a command logged as a diagnostic.
++func printError(err error) {
++	if diag.IsReported(err) {
++		return
++	}
++
++	if flagsErr, ok := errors.AsType[*flags.Error](err); ok && flagsErr.Type == flags.ErrHelp {
++		fmt.Fprintln(os.Stdout, err)
++
++		return
++	}
++
++	fmt.Fprintln(os.Stderr, err)
++}
++
++func register(doc *docCommand) (*flags.Parser, error) {
++	// run prints the errors, and leaves out those a command logged as a diagnostic
++	parser := flags.NewNamedParser("swagger", flags.HelpFlag|flags.PassDoubleDash)
++	_, err := parser.AddGroup("Application Options", "", &opts)
++	if err != nil {
++		return nil, err
++	}
++
++	parser.ShortDescription = "helps you keep your API well described"
++	parser.LongDescription = `
++Swagger tries to support you as best as possible when building APIs.
++
++It aims to represent the contract of your API with a language agnostic description of your application in json or yaml.
++`
++	_, err = parser.AddCommand("validate", "validate the swagger document", "validate the provided swagger document against a swagger spec", &commands.ValidateSpec{})
++	if err != nil {
++		return nil, err
++	}
++
++	verifyCommand, err := parser.AddCommand(
++		"verify",
++		"check generated files",
++		"Check for missing or out-of-date generated files.",
++		&struct{}{},
++	)
++	if err != nil {
++		return nil, err
++	}
++	verifyServer, err := verifyCommand.AddCommand(
++		"server",
++		"check generated server files",
++		"Check for missing or out-of-date generated server files. Supply the swagger document as a positional argument or with --spec.",
++		&generate.VerifyServer{},
++	)
++	if err != nil {
++		return nil, err
++	}
++	verifyServer.FindOptionByLongName("spec").Description = "the spec file to verify against, as an alternative to the positional argument"
++
++	_, err = parser.AddCommand("init", "initialize a spec document", "initialize a swagger spec document", &commands.InitCmd{})
++	if err != nil {
++		return nil, err
++	}
++
++	_, err = parser.AddCommand("version", "print the version of go-swagger", "print the version of the swagger command you're running", &commands.PrintVersion{})
++	if err != nil {
++		return nil, err
++	}
++
++	_, err = parser.AddCommand("self-update", "update swagger to the latest release", "replace the running swagger binary with a release binary from GitHub, after checking its sha256", &commands.SelfUpdate{})
++	if err != nil {
++		return nil, err
++	}
++
++	_, err = parser.AddCommand("serve", "serve spec and docs", "serve one or several specs and swagger or redoc documentation ui", &commands.ServeCmd{})
++	if err != nil {
++		return nil, err
++	}
++
++	_, err = parser.AddCommand("expand", "expand $ref fields in a swagger spec", "expands the $refs in a swagger document to inline schemas", &commands.ExpandSpec{})
++	if err != nil {
++		return nil, err
++	}
++
++	_, err = parser.AddCommand("flatten", "flattens a swagger document", "expand the remote references in a spec and move inline schemas to definitions, after flattening there are no complex inlined anymore", &commands.FlattenSpec{})
++	if err != nil {
++		return nil, err
++	}
++
++	_, err = parser.AddCommand("mixin", "merge swagger documents", "merge additional specs into first/primary spec by copying their paths and definitions", &commands.MixinSpec{})
++	if err != nil {
++		return nil, err
++	}
++
++	_, err = parser.AddCommand("diff", "diff swagger documents", "diff specs showing which changes will break existing clients", &commands.DiffCommand{})
++	if err != nil {
++		return nil, err
++	}
++
++	markdown := &generate.Markdown{} // shares its options with its subcommand "site"
++	generateCmd := &commands.Generate{Markdown: markdown}
++	genpar, err := parser.AddCommand("generate", "generate go code", "generate go code for the swagger spec file", generateCmd)
++	if err != nil {
++		return nil, err
++	}
++	for _, cmd := range genpar.Commands() {
++		switch cmd.Name {
++		case "spec":
++			cmd.ShortDescription = "generate a swagger spec document from a go application"
++			cmd.LongDescription = cmd.ShortDescription
++		case "client":
++			cmd.ShortDescription = "generate all the files for a client library"
++			cmd.LongDescription = cmd.ShortDescription
++		case "server":
++			cmd.ShortDescription = "generate all the files for a server application"
++			cmd.LongDescription = cmd.ShortDescription
++		case "model":
++			cmd.ShortDescription = "generate one or more models from the swagger spec"
++			cmd.LongDescription = cmd.ShortDescription
++		case "support":
++			cmd.ShortDescription = "generate supporting files like the http server and the api builder"
++			cmd.LongDescription = cmd.ShortDescription
++		case "operation":
++			cmd.ShortDescription = "generate one or more server operations from the swagger spec"
++			cmd.LongDescription = cmd.ShortDescription
++		case "markdown":
++			cmd.ShortDescription = "generate a markdown representation from the swagger spec"
++			cmd.LongDescription = cmd.ShortDescription
++
++			cmd.SubcommandsOptional = true
++			const siteDescription = "generate a folder of markdown pages for Hugo from the swagger spec"
++			if _, err = cmd.AddCommand("site", siteDescription, siteDescription, generate.NewMarkdownSite(markdown)); err != nil {
++				return nil, err
++			}
++		case "cli":
++			cmd.ShortDescription = "generate a command line client tool from the swagger spec"
++			cmd.LongDescription = cmd.ShortDescription
++		}
++	}
++
++	_, err = parser.AddCommand("completion", "print the shell completion script", completionLongDescription, &completionCommand{})
++	if err != nil {
++		return nil, err
++	}
++
++	_, err = parser.AddCommand("build", "build swagger, or a plugin, with your own packages", "", &buildCommand{})
++	if err != nil {
++		return nil, err
++	}
++
++	_, err = parser.AddCommand("doc", "generate CLI usage documentation as markdown", "", doc)
++	if err != nil {
++		return nil, err
++	}
++
++	return parser, nil
++}
++
++func run(parser *flags.Parser, args []string) error {
++	opts.Quiet = func() {
++		log.SetOutput(io.Discard)
++		diag.SetQuiet()
++	}
++
++	opts.LogFile = func(logfile string) {
++		f, err := os.Create(logfile)
++		if err != nil {
++			log.Fatalf("cannot write to file %s: %v", logfile, err)
++		}
++		log.SetOutput(f)
++		diag.SetOutput(f)
++	}
++
++	_, err := parser.ParseArgs(args)
++	if err != nil {
++		printError(err)
++	}
++
++	return err
++}
+diff -ruN base/cmd/swagger/completion/swagger.bash src/cmd/swagger/completion/swagger.bash
+--- base/cmd/swagger/completion/swagger.bash	2026-12-28 01:27:42.000000000 +0100
++++ src/cmd/swagger/completion/swagger.bash	1970-01-01 01:00:00.000000000 +0100
+@@ -1,430 +0,0 @@
+-# bash completion V2 for swagger                              -*- shell-script -*-
+-# SPDX-FileCopyrightText: Copyright 2013-2023 The Cobra Authors
+-# SPDX-License-Identifier: Apache-2.0
+-#
+-# Rendered by hack/completion-scripts with github.com/spf13/cobra v1.10.2. Do not edit.
+-
+-__swagger_debug()
+-{
+-    if [[ -n ${BASH_COMP_DEBUG_FILE-} ]]; then
+-        echo "$*" >> "${BASH_COMP_DEBUG_FILE}"
+-    fi
+-}
+-
+-# Macs have bash3 for which the bash-completion package doesn't include
+-# _init_completion. This is a minimal version of that function.
+-__swagger_init_completion()
+-{
+-    COMPREPLY=()
+-    _get_comp_words_by_ref "$@" cur prev words cword
+-}
+-
+-# This function calls the swagger program to obtain the completion
+-# results and the directive.  It fills the 'out' and 'directive' vars.
+-__swagger_get_completion_results() {
+-    local requestComp lastParam lastChar args
+-
+-    # Prepare the command to request completions for the program.
+-    # Calling ${words[0]} instead of directly swagger allows handling aliases
+-    args=("${words[@]:1}")
+-    requestComp="${words[0]} __complete ${args[*]}"
+-
+-    lastParam=${words[$((${#words[@]}-1))]}
+-    lastChar=${lastParam:$((${#lastParam}-1)):1}
+-    __swagger_debug "lastParam ${lastParam}, lastChar ${lastChar}"
+-
+-    if [[ -z ${cur} && ${lastChar} != = ]]; then
+-        # If the last parameter is complete (there is a space following it)
+-        # We add an extra empty parameter so we can indicate this to the go method.
+-        __swagger_debug "Adding extra empty parameter"
+-        requestComp="${requestComp} ''"
+-    fi
+-
+-    # When completing a flag with an = (e.g., swagger -n=<TAB>)
+-    # bash focuses on the part after the =, so we need to remove
+-    # the flag part from $cur
+-    if [[ ${cur} == -*=* ]]; then
+-        cur="${cur#*=}"
+-    fi
+-
+-    __swagger_debug "Calling ${requestComp}"
+-    # Use eval to handle any environment variables and such
+-    out=$(eval "${requestComp}" 2>/dev/null)
+-
+-    # Extract the directive integer at the very end of the output following a colon (:)
+-    directive=${out##*:}
+-    # Remove the directive
+-    out=${out%:*}
+-    if [[ ${directive} == "${out}" ]]; then
+-        # There is not directive specified
+-        directive=0
+-    fi
+-    __swagger_debug "The completion directive is: ${directive}"
+-    __swagger_debug "The completions are: ${out}"
+-}
+-
+-__swagger_process_completion_results() {
+-    local shellCompDirectiveError=1
+-    local shellCompDirectiveNoSpace=2
+-    local shellCompDirectiveNoFileComp=4
+-    local shellCompDirectiveFilterFileExt=8
+-    local shellCompDirectiveFilterDirs=16
+-    local shellCompDirectiveKeepOrder=32
+-
+-    if (((directive & shellCompDirectiveError) != 0)); then
+-        # Error code.  No completion.
+-        __swagger_debug "Received error from custom completion go code"
+-        return
+-    else
+-        if (((directive & shellCompDirectiveNoSpace) != 0)); then
+-            if [[ $(type -t compopt) == builtin ]]; then
+-                __swagger_debug "Activating no space"
+-                compopt -o nospace
+-            else
+-                __swagger_debug "No space directive not supported in this version of bash"
+-            fi
+-        fi
+-        if (((directive & shellCompDirectiveKeepOrder) != 0)); then
+-            if [[ $(type -t compopt) == builtin ]]; then
+-                # no sort isn't supported for bash less than < 4.4
+-                if [[ ${BASH_VERSINFO[0]} -lt 4 || ( ${BASH_VERSINFO[0]} -eq 4 && ${BASH_VERSINFO[1]} -lt 4 ) ]]; then
+-                    __swagger_debug "No sort directive not supported in this version of bash"
+-                else
+-                    __swagger_debug "Activating keep order"
+-                    compopt -o nosort
+-                fi
+-            else
+-                __swagger_debug "No sort directive not supported in this version of bash"
+-            fi
+-        fi
+-        if (((directive & shellCompDirectiveNoFileComp) != 0)); then
+-            if [[ $(type -t compopt) == builtin ]]; then
+-                __swagger_debug "Activating no file completion"
+-                compopt +o default
+-            else
+-                __swagger_debug "No file completion directive not supported in this version of bash"
+-            fi
+-        fi
+-    fi
+-
+-    # Separate activeHelp from normal completions
+-    local completions=()
+-    local activeHelp=()
+-    __swagger_extract_activeHelp
+-
+-    if (((directive & shellCompDirectiveFilterFileExt) != 0)); then
+-        # File extension filtering
+-        local fullFilter="" filter filteringCmd
+-
+-        # Do not use quotes around the $completions variable or else newline
+-        # characters will be kept.
+-        for filter in ${completions[*]}; do
+-            fullFilter+="$filter|"
+-        done
+-
+-        filteringCmd="_filedir $fullFilter"
+-        __swagger_debug "File filtering command: $filteringCmd"
+-        $filteringCmd
+-    elif (((directive & shellCompDirectiveFilterDirs) != 0)); then
+-        # File completion for directories only
+-
+-        local subdir
+-        subdir=${completions[0]}
+-        if [[ -n $subdir ]]; then
+-            __swagger_debug "Listing directories in $subdir"
+-            pushd "$subdir" >/dev/null 2>&1 && _filedir -d && popd >/dev/null 2>&1 || return
+-        else
+-            __swagger_debug "Listing directories in ."
+-            _filedir -d
+-        fi
+-    else
+-        __swagger_handle_completion_types
+-    fi
+-
+-    __swagger_handle_special_char "$cur" :
+-    __swagger_handle_special_char "$cur" =
+-
+-    # Print the activeHelp statements before we finish
+-    __swagger_handle_activeHelp
+-}
+-
+-__swagger_handle_activeHelp() {
+-    # Print the activeHelp statements
+-    if ((${#activeHelp[*]} != 0)); then
+-        if [ -z $COMP_TYPE ]; then
+-            # Bash v3 does not set the COMP_TYPE variable.
+-            printf "\n";
+-            printf "%s\n" "${activeHelp[@]}"
+-            printf "\n"
+-            __swagger_reprint_commandLine
+-            return
+-        fi
+-
+-        # Only print ActiveHelp on the second TAB press
+-        if [ $COMP_TYPE -eq 63 ]; then
+-            printf "\n"
+-            printf "%s\n" "${activeHelp[@]}"
+-
+-            if ((${#COMPREPLY[*]} == 0)); then
+-                # When there are no completion choices from the program, file completion
+-                # may kick in if the program has not disabled it; in such a case, we want
+-                # to know if any files will match what the user typed, so that we know if
+-                # there will be completions presented, so that we know how to handle ActiveHelp.
+-                # To find out, we actually trigger the file completion ourselves;
+-                # the call to _filedir will fill COMPREPLY if files match.
+-                if (((directive & shellCompDirectiveNoFileComp) == 0)); then
+-                    __swagger_debug "Listing files"
+-                    _filedir
+-                fi
+-            fi
+-
+-            if ((${#COMPREPLY[*]} != 0)); then
+-                # If there are completion choices to be shown, print a delimiter.
+-                # Re-printing the command-line will automatically be done
+-                # by the shell when it prints the completion choices.
+-                printf -- "--"
+-            else
+-                # When there are no completion choices at all, we need
+-                # to re-print the command-line since the shell will
+-                # not be doing it itself.
+-                __swagger_reprint_commandLine
+-            fi
+-        elif [ $COMP_TYPE -eq 37 ] || [ $COMP_TYPE -eq 42 ]; then
+-            # For completion type: menu-complete/menu-complete-backward and insert-completions
+-            # the completions are immediately inserted into the command-line, so we first
+-            # print the activeHelp message and reprint the command-line since the shell won't.
+-            printf "\n"
+-            printf "%s\n" "${activeHelp[@]}"
+-
+-            __swagger_reprint_commandLine
+-        fi
+-    fi
+-}
+-
+-__swagger_reprint_commandLine() {
+-    # The prompt format is only available from bash 4.4.
+-    # We test if it is available before using it.
+-    if (x=${PS1@P}) 2> /dev/null; then
+-        printf "%s" "${PS1@P}${COMP_LINE[@]}"
+-    else
+-        # Can't print the prompt.  Just print the
+-        # text the user had typed, it is workable enough.
+-        printf "%s" "${COMP_LINE[@]}"
+-    fi
+-}
+-
+-# Separate activeHelp lines from real completions.
+-# Fills the $activeHelp and $completions arrays.
+-__swagger_extract_activeHelp() {
+-    local activeHelpMarker="_activeHelp_ "
+-    local endIndex=${#activeHelpMarker}
+-
+-    while IFS='' read -r comp; do
+-        [[ -z $comp ]] && continue
+-
+-        if [[ ${comp:0:endIndex} == $activeHelpMarker ]]; then
+-            comp=${comp:endIndex}
+-            __swagger_debug "ActiveHelp found: $comp"
+-            if [[ -n $comp ]]; then
+-                activeHelp+=("$comp")
+-            fi
+-        else
+-            # Not an activeHelp line but a normal completion
+-            completions+=("$comp")
+-        fi
+-    done <<<"${out}"
+-}
+-
+-__swagger_handle_completion_types() {
+-    __swagger_debug "__swagger_handle_completion_types: COMP_TYPE is $COMP_TYPE"
+-
+-    case $COMP_TYPE in
+-    37|42)
+-        # Type: menu-complete/menu-complete-backward and insert-completions
+-        # If the user requested inserting one completion at a time, or all
+-        # completions at once on the command-line we must remove the descriptions.
+-        # https://github.com/spf13/cobra/issues/1508
+-
+-        # If there are no completions, we don't need to do anything
+-        (( ${#completions[@]} == 0 )) && return 0
+-
+-        local tab=$'\t'
+-
+-        # Strip any description and escape the completion to handled special characters
+-        IFS=$'\n' read -ra completions -d '' < <(printf "%q\n" "${completions[@]%%$tab*}")
+-
+-        # Only consider the completions that match
+-        IFS=$'\n' read -ra COMPREPLY -d '' < <(IFS=$'\n'; compgen -W "${completions[*]}" -- "${cur}")
+-
+-        # compgen looses the escaping so we need to escape all completions again since they will
+-        # all be inserted on the command-line.
+-        IFS=$'\n' read -ra COMPREPLY -d '' < <(printf "%q\n" "${COMPREPLY[@]}")
+-        ;;
+-
+-    *)
+-        # Type: complete (normal completion)
+-        __swagger_handle_standard_completion_case
+-        ;;
+-    esac
+-}
+-
+-__swagger_handle_standard_completion_case() {
+-    local tab=$'\t'
+-
+-    # If there are no completions, we don't need to do anything
+-    (( ${#completions[@]} == 0 )) && return 0
+-
+-    # Short circuit to optimize if we don't have descriptions
+-    if [[ "${completions[*]}" != *$tab* ]]; then
+-        # First, escape the completions to handle special characters
+-        IFS=$'\n' read -ra completions -d '' < <(printf "%q\n" "${completions[@]}")
+-        # Only consider the completions that match what the user typed
+-        IFS=$'\n' read -ra COMPREPLY -d '' < <(IFS=$'\n'; compgen -W "${completions[*]}" -- "${cur}")
+-
+-        # compgen looses the escaping so, if there is only a single completion, we need to
+-        # escape it again because it will be inserted on the command-line.  If there are multiple
+-        # completions, we don't want to escape them because they will be printed in a list
+-        # and we don't want to show escape characters in that list.
+-        if (( ${#COMPREPLY[@]} == 1 )); then
+-            COMPREPLY[0]=$(printf "%q" "${COMPREPLY[0]}")
+-        fi
+-        return 0
+-    fi
+-
+-    local longest=0
+-    local compline
+-    # Look for the longest completion so that we can format things nicely
+-    while IFS='' read -r compline; do
+-        [[ -z $compline ]] && continue
+-
+-        # Before checking if the completion matches what the user typed,
+-        # we need to strip any description and escape the completion to handle special
+-        # characters because those escape characters are part of what the user typed.
+-        # Don't call "printf" in a sub-shell because it will be much slower
+-        # since we are in a loop.
+-        printf -v comp "%q" "${compline%%$tab*}" &>/dev/null || comp=$(printf "%q" "${compline%%$tab*}")
+-
+-        # Only consider the completions that match
+-        [[ $comp == "$cur"* ]] || continue
+-
+-        # The completions matches.  Add it to the list of full completions including
+-        # its description.  We don't escape the completion because it may get printed
+-        # in a list if there are more than one and we don't want show escape characters
+-        # in that list.
+-        COMPREPLY+=("$compline")
+-
+-        # Strip any description before checking the length, and again, don't escape
+-        # the completion because this length is only used when printing the completions
+-        # in a list and we don't want show escape characters in that list.
+-        comp=${compline%%$tab*}
+-        if ((${#comp}>longest)); then
+-            longest=${#comp}
+-        fi
+-    done < <(printf "%s\n" "${completions[@]}")
+-
+-    # If there is a single completion left, remove the description text and escape any special characters
+-    if ((${#COMPREPLY[*]} == 1)); then
+-        __swagger_debug "COMPREPLY[0]: ${COMPREPLY[0]}"
+-        COMPREPLY[0]=$(printf "%q" "${COMPREPLY[0]%%$tab*}")
+-        __swagger_debug "Removed description from single completion, which is now: ${COMPREPLY[0]}"
+-    else
+-        # Format the descriptions
+-        __swagger_format_comp_descriptions $longest
+-    fi
+-}
+-
+-__swagger_handle_special_char()
+-{
+-    local comp="$1"
+-    local char=$2
+-    if [[ "$comp" == *${char}* && "$COMP_WORDBREAKS" == *${char}* ]]; then
+-        local word=${comp%"${comp##*${char}}"}
+-        local idx=${#COMPREPLY[*]}
+-        while ((--idx >= 0)); do
+-            COMPREPLY[idx]=${COMPREPLY[idx]#"$word"}
+-        done
+-    fi
+-}
+-
+-__swagger_format_comp_descriptions()
+-{
+-    local tab=$'\t'
+-    local comp desc maxdesclength
+-    local longest=$1
+-
+-    local i ci
+-    for ci in ${!COMPREPLY[*]}; do
+-        comp=${COMPREPLY[ci]}
+-        # Properly format the description string which follows a tab character if there is one
+-        if [[ "$comp" == *$tab* ]]; then
+-            __swagger_debug "Original comp: $comp"
+-            desc=${comp#*$tab}
+-            comp=${comp%%$tab*}
+-
+-            # $COLUMNS stores the current shell width.
+-            # Remove an extra 4 because we add 2 spaces and 2 parentheses.
+-            maxdesclength=$(( COLUMNS - longest - 4 ))
+-
+-            # Make sure we can fit a description of at least 8 characters
+-            # if we are to align the descriptions.
+-            if ((maxdesclength > 8)); then
+-                # Add the proper number of spaces to align the descriptions
+-                for ((i = ${#comp} ; i < longest ; i++)); do
+-                    comp+=" "
+-                done
+-            else
+-                # Don't pad the descriptions so we can fit more text after the completion
+-                maxdesclength=$(( COLUMNS - ${#comp} - 4 ))
+-            fi
+-
+-            # If there is enough space for any description text,
+-            # truncate the descriptions that are too long for the shell width
+-            if ((maxdesclength > 0)); then
+-                if ((${#desc} > maxdesclength)); then
+-                    desc=${desc:0:$(( maxdesclength - 1 ))}
+-                    desc+="…"
+-                fi
+-                comp+="  ($desc)"
+-            fi
+-            COMPREPLY[ci]=$comp
+-            __swagger_debug "Final comp: $comp"
+-        fi
+-    done
+-}
+-
+-__start_swagger()
+-{
+-    local cur prev words cword split
+-
+-    COMPREPLY=()
+-
+-    # Call _init_completion from the bash-completion package
+-    # to prepare the arguments properly
+-    if declare -F _init_completion >/dev/null 2>&1; then
+-        _init_completion -n =: || return
+-    else
+-        __swagger_init_completion -n =: || return
+-    fi
+-
+-    __swagger_debug
+-    __swagger_debug "========= starting completion logic =========="
+-    __swagger_debug "cur is ${cur}, words[*] is ${words[*]}, #words[@] is ${#words[@]}, cword is $cword"
+-
+-    # The user could have moved the cursor backwards on the command-line.
+-    # We need to trigger completion from the $cword location, so we need
+-    # to truncate the command-line ($words) up to the $cword location.
+-    words=("${words[@]:0:$cword+1}")
+-    __swagger_debug "Truncated words[*]: ${words[*]},"
+-
+-    local out directive
+-    __swagger_get_completion_results
+-    __swagger_process_completion_results
+-}
+-
+-if [[ $(type -t compopt) = "builtin" ]]; then
+-    complete -o default -F __start_swagger swagger
+-else
+-    complete -o default -o nospace -F __start_swagger swagger
+-fi
+-
+-# ex: ts=4 sw=4 et filetype=sh
+diff -ruN base/cmd/swagger/completion/swagger.fish src/cmd/swagger/completion/swagger.fish
+--- base/cmd/swagger/completion/swagger.fish	2026-12-28 01:27:42.000000000 +0100
++++ src/cmd/swagger/completion/swagger.fish	1970-01-01 01:00:00.000000000 +0100
+@@ -1,239 +0,0 @@
+-# fish completion for swagger                              -*- shell-script -*-
+-# SPDX-FileCopyrightText: Copyright 2013-2023 The Cobra Authors
+-# SPDX-License-Identifier: Apache-2.0
+-#
+-# Rendered by hack/completion-scripts with github.com/spf13/cobra v1.10.2. Do not edit.
+-
+-function __swagger_debug
+-    set -l file "$BASH_COMP_DEBUG_FILE"
+-    if test -n "$file"
+-        echo "$argv" >> $file
+-    end
+-end
+-
+-function __swagger_perform_completion
+-    __swagger_debug "Starting __swagger_perform_completion"
+-
+-    # Extract all args except the last one
+-    set -l args (commandline -opc)
+-    # Extract the last arg and escape it in case it is a space
+-    set -l lastArg (string escape -- (commandline -ct))
+-
+-    __swagger_debug "args: $args"
+-    __swagger_debug "last arg: $lastArg"
+-
+-    # Disable ActiveHelp which is not supported for fish shell
+-    set -l requestComp "SWAGGER_ACTIVE_HELP=0 $args[1] __complete $args[2..-1] $lastArg"
+-
+-    __swagger_debug "Calling $requestComp"
+-    set -l results (eval $requestComp 2> /dev/null)
+-
+-    # Some programs may output extra empty lines after the directive.
+-    # Let's ignore them or else it will break completion.
+-    # Ref: https://github.com/spf13/cobra/issues/1279
+-    for line in $results[-1..1]
+-        if test (string trim -- $line) = ""
+-            # Found an empty line, remove it
+-            set results $results[1..-2]
+-        else
+-            # Found non-empty line, we have our proper output
+-            break
+-        end
+-    end
+-
+-    set -l comps $results[1..-2]
+-    set -l directiveLine $results[-1]
+-
+-    # For Fish, when completing a flag with an = (e.g., <program> -n=<TAB>)
+-    # completions must be prefixed with the flag
+-    set -l flagPrefix (string match -r -- '-.*=' "$lastArg")
+-
+-    __swagger_debug "Comps: $comps"
+-    __swagger_debug "DirectiveLine: $directiveLine"
+-    __swagger_debug "flagPrefix: $flagPrefix"
+-
+-    for comp in $comps
+-        printf "%s%s\n" "$flagPrefix" "$comp"
+-    end
+-
+-    printf "%s\n" "$directiveLine"
+-end
+-
+-# this function limits calls to __swagger_perform_completion, by caching the result behind $__swagger_perform_completion_once_result
+-function __swagger_perform_completion_once
+-    __swagger_debug "Starting __swagger_perform_completion_once"
+-
+-    if test -n "$__swagger_perform_completion_once_result"
+-        __swagger_debug "Seems like a valid result already exists, skipping __swagger_perform_completion"
+-        return 0
+-    end
+-
+-    set --global __swagger_perform_completion_once_result (__swagger_perform_completion)
+-    if test -z "$__swagger_perform_completion_once_result"
+-        __swagger_debug "No completions, probably due to a failure"
+-        return 1
+-    end
+-
+-    __swagger_debug "Performed completions and set __swagger_perform_completion_once_result"
+-    return 0
+-end
+-
+-# this function is used to clear the $__swagger_perform_completion_once_result variable after completions are run
+-function __swagger_clear_perform_completion_once_result
+-    __swagger_debug ""
+-    __swagger_debug "========= clearing previously set __swagger_perform_completion_once_result variable =========="
+-    set --erase __swagger_perform_completion_once_result
+-    __swagger_debug "Successfully erased the variable __swagger_perform_completion_once_result"
+-end
+-
+-function __swagger_requires_order_preservation
+-    __swagger_debug ""
+-    __swagger_debug "========= checking if order preservation is required =========="
+-
+-    __swagger_perform_completion_once
+-    if test -z "$__swagger_perform_completion_once_result"
+-        __swagger_debug "Error determining if order preservation is required"
+-        return 1
+-    end
+-
+-    set -l directive (string sub --start 2 $__swagger_perform_completion_once_result[-1])
+-    __swagger_debug "Directive is: $directive"
+-
+-    set -l shellCompDirectiveKeepOrder 32
+-    set -l keeporder (math (math --scale 0 $directive / $shellCompDirectiveKeepOrder) % 2)
+-    __swagger_debug "Keeporder is: $keeporder"
+-
+-    if test $keeporder -ne 0
+-        __swagger_debug "This does require order preservation"
+-        return 0
+-    end
+-
+-    __swagger_debug "This doesn't require order preservation"
+-    return 1
+-end
+-
+-
+-# This function does two things:
+-# - Obtain the completions and store them in the global __swagger_comp_results
+-# - Return false if file completion should be performed
+-function __swagger_prepare_completions
+-    __swagger_debug ""
+-    __swagger_debug "========= starting completion logic =========="
+-
+-    # Start fresh
+-    set --erase __swagger_comp_results
+-
+-    __swagger_perform_completion_once
+-    __swagger_debug "Completion results: $__swagger_perform_completion_once_result"
+-
+-    if test -z "$__swagger_perform_completion_once_result"
+-        __swagger_debug "No completion, probably due to a failure"
+-        # Might as well do file completion, in case it helps
+-        return 1
+-    end
+-
+-    set -l directive (string sub --start 2 $__swagger_perform_completion_once_result[-1])
+-    set --global __swagger_comp_results $__swagger_perform_completion_once_result[1..-2]
+-
+-    __swagger_debug "Completions are: $__swagger_comp_results"
+-    __swagger_debug "Directive is: $directive"
+-
+-    set -l shellCompDirectiveError 1
+-    set -l shellCompDirectiveNoSpace 2
+-    set -l shellCompDirectiveNoFileComp 4
+-    set -l shellCompDirectiveFilterFileExt 8
+-    set -l shellCompDirectiveFilterDirs 16
+-
+-    if test -z "$directive"
+-        set directive 0
+-    end
+-
+-    set -l compErr (math (math --scale 0 $directive / $shellCompDirectiveError) % 2)
+-    if test $compErr -eq 1
+-        __swagger_debug "Received error directive: aborting."
+-        # Might as well do file completion, in case it helps
+-        return 1
+-    end
+-
+-    set -l filefilter (math (math --scale 0 $directive / $shellCompDirectiveFilterFileExt) % 2)
+-    set -l dirfilter (math (math --scale 0 $directive / $shellCompDirectiveFilterDirs) % 2)
+-    if test $filefilter -eq 1; or test $dirfilter -eq 1
+-        __swagger_debug "File extension filtering or directory filtering not supported"
+-        # Do full file completion instead
+-        return 1
+-    end
+-
+-    set -l nospace (math (math --scale 0 $directive / $shellCompDirectiveNoSpace) % 2)
+-    set -l nofiles (math (math --scale 0 $directive / $shellCompDirectiveNoFileComp) % 2)
+-
+-    __swagger_debug "nospace: $nospace, nofiles: $nofiles"
+-
+-    # If we want to prevent a space, or if file completion is NOT disabled,
+-    # we need to count the number of valid completions.
+-    # To do so, we will filter on prefix as the completions we have received
+-    # may not already be filtered so as to allow fish to match on different
+-    # criteria than the prefix.
+-    if test $nospace -ne 0; or test $nofiles -eq 0
+-        set -l prefix (commandline -t | string escape --style=regex)
+-        __swagger_debug "prefix: $prefix"
+-
+-        set -l completions (string match -r -- "^$prefix.*" $__swagger_comp_results)
+-        set --global __swagger_comp_results $completions
+-        __swagger_debug "Filtered completions are: $__swagger_comp_results"
+-
+-        # Important not to quote the variable for count to work
+-        set -l numComps (count $__swagger_comp_results)
+-        __swagger_debug "numComps: $numComps"
+-
+-        if test $numComps -eq 1; and test $nospace -ne 0
+-            # We must first split on \t to get rid of the descriptions to be
+-            # able to check what the actual completion will be.
+-            # We don't need descriptions anyway since there is only a single
+-            # real completion which the shell will expand immediately.
+-            set -l split (string split --max 1 \t $__swagger_comp_results[1])
+-
+-            # Fish won't add a space if the completion ends with any
+-            # of the following characters: @=/:.,
+-            set -l lastChar (string sub -s -1 -- $split)
+-            if not string match -r -q "[@=/:.,]" -- "$lastChar"
+-                # In other cases, to support the "nospace" directive we trick the shell
+-                # by outputting an extra, longer completion.
+-                __swagger_debug "Adding second completion to perform nospace directive"
+-                set --global __swagger_comp_results $split[1] $split[1].
+-                __swagger_debug "Completions are now: $__swagger_comp_results"
+-            end
+-        end
+-
+-        if test $numComps -eq 0; and test $nofiles -eq 0
+-            # To be consistent with bash and zsh, we only trigger file
+-            # completion when there are no other completions
+-            __swagger_debug "Requesting file completion"
+-            return 1
+-        end
+-    end
+-
+-    return 0
+-end
+-
+-# Since Fish completions are only loaded once the user triggers them, we trigger them ourselves
+-# so we can properly delete any completions provided by another script.
+-# Only do this if the program can be found, or else fish may print some errors; besides,
+-# the existing completions will only be loaded if the program can be found.
+-if type -q "swagger"
+-    # The space after the program name is essential to trigger completion for the program
+-    # and not completion of the program name itself.
+-    # Also, we use '> /dev/null 2>&1' since '&>' is not supported in older versions of fish.
+-    complete --do-complete "swagger " > /dev/null 2>&1
+-end
+-
+-# Remove any pre-existing completions for the program since we will be handling all of them.
+-complete -c swagger -e
+-
+-# this will get called after the two calls below and clear the $__swagger_perform_completion_once_result global
+-complete -c swagger -n '__swagger_clear_perform_completion_once_result'
+-# The call to __swagger_prepare_completions will setup __swagger_comp_results
+-# which provides the program's completion choices.
+-# If this doesn't require order preservation, we don't use the -k flag
+-complete -c swagger -n 'not __swagger_requires_order_preservation && __swagger_prepare_completions' -f -a '$__swagger_comp_results'
+-# otherwise we use the -k flag
+-complete -k -c swagger -n '__swagger_requires_order_preservation && __swagger_prepare_completions' -f -a '$__swagger_comp_results'
+diff -ruN base/cmd/swagger/completion/swagger.ps1 src/cmd/swagger/completion/swagger.ps1
+--- base/cmd/swagger/completion/swagger.ps1	2026-12-28 01:27:42.000000000 +0100
++++ src/cmd/swagger/completion/swagger.ps1	1970-01-01 01:00:00.000000000 +0100
+@@ -1,274 +0,0 @@
+-# powershell completion for swagger                              -*- shell-script -*-
+-# SPDX-FileCopyrightText: Copyright 2013-2023 The Cobra Authors
+-# SPDX-License-Identifier: Apache-2.0
+-#
+-# Rendered by hack/completion-scripts with github.com/spf13/cobra v1.10.2. Do not edit.
+-
+-function __swagger_debug {
+-    if ($env:BASH_COMP_DEBUG_FILE) {
+-        "$args" | Out-File -Append -FilePath "$env:BASH_COMP_DEBUG_FILE"
+-    }
+-}
+-
+-filter __swagger_escapeStringWithSpecialChars {
+-    $_ -replace '\s|#|@|\$|;|,|''|\{|\}|\(|\)|"|`|\||<|>|&','`$&'
+-}
+-
+-[scriptblock]${__swaggerCompleterBlock} = {
+-    param(
+-            $WordToComplete,
+-            $CommandAst,
+-            $CursorPosition
+-        )
+-
+-    # Get the current command line and convert into a string
+-    $Command = $CommandAst.CommandElements
+-    $Command = "$Command"
+-
+-    __swagger_debug ""
+-    __swagger_debug "========= starting completion logic =========="
+-    __swagger_debug "WordToComplete: $WordToComplete Command: $Command CursorPosition: $CursorPosition"
+-
+-    # The user could have moved the cursor backwards on the command-line.
+-    # We need to trigger completion from the $CursorPosition location, so we need
+-    # to truncate the command-line ($Command) up to the $CursorPosition location.
+-    # Make sure the $Command is longer then the $CursorPosition before we truncate.
+-    # This happens because the $Command does not include the last space.
+-    if ($Command.Length -gt $CursorPosition) {
+-        $Command=$Command.Substring(0,$CursorPosition)
+-    }
+-    __swagger_debug "Truncated command: $Command"
+-
+-    $ShellCompDirectiveError=1
+-    $ShellCompDirectiveNoSpace=2
+-    $ShellCompDirectiveNoFileComp=4
+-    $ShellCompDirectiveFilterFileExt=8
+-    $ShellCompDirectiveFilterDirs=16
+-    $ShellCompDirectiveKeepOrder=32
+-
+-    # Prepare the command to request completions for the program.
+-    # Split the command at the first space to separate the program and arguments.
+-    $Program,$Arguments = $Command.Split(" ",2)
+-
+-    $RequestComp="$Program __complete $Arguments"
+-    __swagger_debug "RequestComp: $RequestComp"
+-
+-    # we cannot use $WordToComplete because it
+-    # has the wrong values if the cursor was moved
+-    # so use the last argument
+-    if ($WordToComplete -ne "" ) {
+-        $WordToComplete = $Arguments.Split(" ")[-1]
+-    }
+-    __swagger_debug "New WordToComplete: $WordToComplete"
+-
+-
+-    # Check for flag with equal sign
+-    $IsEqualFlag = ($WordToComplete -Like "--*=*" )
+-    if ( $IsEqualFlag ) {
+-        __swagger_debug "Completing equal sign flag"
+-        # Remove the flag part
+-        $Flag,$WordToComplete = $WordToComplete.Split("=",2)
+-    }
+-
+-    if ( $WordToComplete -eq "" -And ( -Not $IsEqualFlag )) {
+-        # If the last parameter is complete (there is a space following it)
+-        # We add an extra empty parameter so we can indicate this to the go method.
+-        __swagger_debug "Adding extra empty parameter"
+-        # PowerShell 7.2+ changed the way how the arguments are passed to executables,
+-        # so for pre-7.2 or when Legacy argument passing is enabled we need to use
+-        # `"`" to pass an empty argument, a "" or '' does not work!!!
+-        if ($PSVersionTable.PsVersion -lt [version]'7.2.0' -or
+-            ($PSVersionTable.PsVersion -lt [version]'7.3.0' -and -not [ExperimentalFeature]::IsEnabled("PSNativeCommandArgumentPassing")) -or
+-            (($PSVersionTable.PsVersion -ge [version]'7.3.0' -or [ExperimentalFeature]::IsEnabled("PSNativeCommandArgumentPassing")) -and
+-              $PSNativeCommandArgumentPassing -eq 'Legacy')) {
+-             $RequestComp="$RequestComp" + ' `"`"'
+-        } else {
+-             $RequestComp="$RequestComp" + ' ""'
+-        }
+-    }
+-
+-    __swagger_debug "Calling $RequestComp"
+-    # First disable ActiveHelp which is not supported for Powershell
+-    ${env:SWAGGER_ACTIVE_HELP}=0
+-
+-    #call the command store the output in $out and redirect stderr and stdout to null
+-    # $Out is an array contains each line per element
+-    Invoke-Expression -OutVariable out "$RequestComp" 2>&1 | Out-Null
+-
+-    # get directive from last line
+-    [int]$Directive = $Out[-1].TrimStart(':')
+-    if ($Directive -eq "") {
+-        # There is no directive specified
+-        $Directive = 0
+-    }
+-    __swagger_debug "The completion directive is: $Directive"
+-
+-    # remove directive (last element) from out
+-    $Out = $Out | Where-Object { $_ -ne $Out[-1] }
+-    __swagger_debug "The completions are: $Out"
+-
+-    if (($Directive -band $ShellCompDirectiveError) -ne 0 ) {
+-        # Error code.  No completion.
+-        __swagger_debug "Received error from custom completion go code"
+-        return
+-    }
+-
+-    $Longest = 0
+-    [Array]$Values = $Out | ForEach-Object {
+-        #Split the output in name and description
+-        $Name, $Description = $_.Split("`t",2)
+-        __swagger_debug "Name: $Name Description: $Description"
+-
+-        # Look for the longest completion so that we can format things nicely
+-        if ($Longest -lt $Name.Length) {
+-            $Longest = $Name.Length
+-        }
+-
+-        # Set the description to a one space string if there is none set.
+-        # This is needed because the CompletionResult does not accept an empty string as argument
+-        if (-Not $Description) {
+-            $Description = " "
+-        }
+-        New-Object -TypeName PSCustomObject -Property @{
+-            Name = "$Name"
+-            Description = "$Description"
+-        }
+-    }
+-
+-
+-    $Space = " "
+-    if (($Directive -band $ShellCompDirectiveNoSpace) -ne 0 ) {
+-        # remove the space here
+-        __swagger_debug "ShellCompDirectiveNoSpace is called"
+-        $Space = ""
+-    }
+-
+-    if ((($Directive -band $ShellCompDirectiveFilterFileExt) -ne 0 ) -or
+-       (($Directive -band $ShellCompDirectiveFilterDirs) -ne 0 ))  {
+-        __swagger_debug "ShellCompDirectiveFilterFileExt ShellCompDirectiveFilterDirs are not supported"
+-
+-        # return here to prevent the completion of the extensions
+-        return
+-    }
+-
+-    $Values = $Values | Where-Object {
+-        # filter the result
+-        $_.Name -like "$WordToComplete*"
+-
+-        # Join the flag back if we have an equal sign flag
+-        if ( $IsEqualFlag ) {
+-            __swagger_debug "Join the equal sign flag back to the completion value"
+-            $_.Name = $Flag + "=" + $_.Name
+-        }
+-    }
+-
+-    # we sort the values in ascending order by name if keep order isn't passed
+-    if (($Directive -band $ShellCompDirectiveKeepOrder) -eq 0 ) {
+-        $Values = $Values | Sort-Object -Property Name
+-    }
+-
+-    if (($Directive -band $ShellCompDirectiveNoFileComp) -ne 0 ) {
+-        __swagger_debug "ShellCompDirectiveNoFileComp is called"
+-
+-        if ($Values.Length -eq 0) {
+-            # Just print an empty string here so the
+-            # shell does not start to complete paths.
+-            # We cannot use CompletionResult here because
+-            # it does not accept an empty string as argument.
+-            ""
+-            return
+-        }
+-    }
+-
+-    # Get the current mode
+-    $Mode = (Get-PSReadLineKeyHandler | Where-Object {$_.Key -eq "Tab" }).Function
+-    __swagger_debug "Mode: $Mode"
+-
+-    $Values | ForEach-Object {
+-
+-        # store temporary because switch will overwrite $_
+-        $comp = $_
+-
+-        # PowerShell supports three different completion modes
+-        # - TabCompleteNext (default windows style - on each key press the next option is displayed)
+-        # - Complete (works like bash)
+-        # - MenuComplete (works like zsh)
+-        # You set the mode with Set-PSReadLineKeyHandler -Key Tab -Function <mode>
+-
+-        # CompletionResult Arguments:
+-        # 1) CompletionText text to be used as the auto completion result
+-        # 2) ListItemText   text to be displayed in the suggestion list
+-        # 3) ResultType     type of completion result
+-        # 4) ToolTip        text for the tooltip with details about the object
+-
+-        switch ($Mode) {
+-
+-            # bash like
+-            "Complete" {
+-
+-                if ($Values.Length -eq 1) {
+-                    __swagger_debug "Only one completion left"
+-
+-                    # insert space after value
+-                    $CompletionText = $($comp.Name | __swagger_escapeStringWithSpecialChars) + $Space
+-                    if ($ExecutionContext.SessionState.LanguageMode -eq "FullLanguage"){
+-                        [System.Management.Automation.CompletionResult]::new($CompletionText, "$($comp.Name)", 'ParameterValue', "$($comp.Description)")
+-                    } else {
+-                        $CompletionText
+-                    }
+-
+-                } else {
+-                    # Add the proper number of spaces to align the descriptions
+-                    while($comp.Name.Length -lt $Longest) {
+-                        $comp.Name = $comp.Name + " "
+-                    }
+-
+-                    # Check for empty description and only add parentheses if needed
+-                    if ($($comp.Description) -eq " " ) {
+-                        $Description = ""
+-                    } else {
+-                        $Description = "  ($($comp.Description))"
+-                    }
+-
+-                    $CompletionText = "$($comp.Name)$Description"
+-                    if ($ExecutionContext.SessionState.LanguageMode -eq "FullLanguage"){
+-                        [System.Management.Automation.CompletionResult]::new($CompletionText, "$($comp.Name)$Description", 'ParameterValue', "$($comp.Description)")
+-                    } else {
+-                        $CompletionText
+-                    }
+-                }
+-             }
+-
+-            # zsh like
+-            "MenuComplete" {
+-                # insert space after value
+-                # MenuComplete will automatically show the ToolTip of
+-                # the highlighted value at the bottom of the suggestions.
+-
+-                $CompletionText = $($comp.Name | __swagger_escapeStringWithSpecialChars) + $Space
+-                if ($ExecutionContext.SessionState.LanguageMode -eq "FullLanguage"){
+-                    [System.Management.Automation.CompletionResult]::new($CompletionText, "$($comp.Name)", 'ParameterValue', "$($comp.Description)")
+-                } else {
+-                    $CompletionText
+-                }
+-            }
+-
+-            # TabCompleteNext and in case we get something unknown
+-            Default {
+-                # Like MenuComplete but we don't want to add a space here because
+-                # the user need to press space anyway to get the completion.
+-                # Description will not be shown because that's not possible with TabCompleteNext
+-
+-                $CompletionText = $($comp.Name | __swagger_escapeStringWithSpecialChars)
+-                if ($ExecutionContext.SessionState.LanguageMode -eq "FullLanguage"){
+-                    [System.Management.Automation.CompletionResult]::new($CompletionText, "$($comp.Name)", 'ParameterValue', "$($comp.Description)")
+-                } else {
+-                    $CompletionText
+-                }
+-            }
+-        }
+-
+-    }
+-}
+-
+-Register-ArgumentCompleter -CommandName 'swagger' -ScriptBlock ${__swaggerCompleterBlock}
+diff -ruN base/cmd/swagger/completion/swagger.zsh src/cmd/swagger/completion/swagger.zsh
+--- base/cmd/swagger/completion/swagger.zsh	2026-12-28 01:27:42.000000000 +0100
++++ src/cmd/swagger/completion/swagger.zsh	1970-01-01 01:00:00.000000000 +0100
+@@ -1,216 +0,0 @@
+-#compdef swagger
+-# SPDX-FileCopyrightText: Copyright 2013-2023 The Cobra Authors
+-# SPDX-License-Identifier: Apache-2.0
+-#
+-# Rendered by hack/completion-scripts with github.com/spf13/cobra v1.10.2. Do not edit.
+-compdef _swagger swagger
+-
+-# zsh completion for swagger                              -*- shell-script -*-
+-
+-__swagger_debug()
+-{
+-    local file="$BASH_COMP_DEBUG_FILE"
+-    if [[ -n ${file} ]]; then
+-        echo "$*" >> "${file}"
+-    fi
+-}
+-
+-_swagger()
+-{
+-    local shellCompDirectiveError=1
+-    local shellCompDirectiveNoSpace=2
+-    local shellCompDirectiveNoFileComp=4
+-    local shellCompDirectiveFilterFileExt=8
+-    local shellCompDirectiveFilterDirs=16
+-    local shellCompDirectiveKeepOrder=32
+-
+-    local lastParam lastChar flagPrefix requestComp out directive comp lastComp noSpace keepOrder
+-    local -a completions
+-
+-    __swagger_debug "\n========= starting completion logic =========="
+-    __swagger_debug "CURRENT: ${CURRENT}, words[*]: ${words[*]}"
+-
+-    # The user could have moved the cursor backwards on the command-line.
+-    # We need to trigger completion from the $CURRENT location, so we need
+-    # to truncate the command-line ($words) up to the $CURRENT location.
+-    # (We cannot use $CURSOR as its value does not work when a command is an alias.)
+-    words=("${=words[1,CURRENT]}")
+-    __swagger_debug "Truncated words[*]: ${words[*]},"
+-
+-    lastParam=${words[-1]}
+-    lastChar=${lastParam[-1]}
+-    __swagger_debug "lastParam: ${lastParam}, lastChar: ${lastChar}"
+-
+-    # For zsh, when completing a flag with an = (e.g., swagger -n=<TAB>)
+-    # completions must be prefixed with the flag
+-    setopt local_options BASH_REMATCH
+-    if [[ "${lastParam}" =~ '-.*=' ]]; then
+-        # We are dealing with a flag with an =
+-        flagPrefix="-P ${BASH_REMATCH}"
+-    fi
+-
+-    # Prepare the command to obtain completions
+-    requestComp="${words[1]} __complete ${words[2,-1]}"
+-    if [ "${lastChar}" = "" ]; then
+-        # If the last parameter is complete (there is a space following it)
+-        # We add an extra empty parameter so we can indicate this to the go completion code.
+-        __swagger_debug "Adding extra empty parameter"
+-        requestComp="${requestComp} \"\""
+-    fi
+-
+-    __swagger_debug "About to call: eval ${requestComp}"
+-
+-    # Use eval to handle any environment variables and such
+-    out=$(eval ${requestComp} 2>/dev/null)
+-    __swagger_debug "completion output: ${out}"
+-
+-    # Extract the directive integer following a : from the last line
+-    local lastLine
+-    while IFS='\n' read -r line; do
+-        lastLine=${line}
+-    done < <(printf "%s\n" "${out[@]}")
+-    __swagger_debug "last line: ${lastLine}"
+-
+-    if [ "${lastLine[1]}" = : ]; then
+-        directive=${lastLine[2,-1]}
+-        # Remove the directive including the : and the newline
+-        local suffix
+-        (( suffix=${#lastLine}+2))
+-        out=${out[1,-$suffix]}
+-    else
+-        # There is no directive specified.  Leave $out as is.
+-        __swagger_debug "No directive found.  Setting do default"
+-        directive=0
+-    fi
+-
+-    __swagger_debug "directive: ${directive}"
+-    __swagger_debug "completions: ${out}"
+-    __swagger_debug "flagPrefix: ${flagPrefix}"
+-
+-    if [ $((directive & shellCompDirectiveError)) -ne 0 ]; then
+-        __swagger_debug "Completion received error. Ignoring completions."
+-        return
+-    fi
+-
+-    local activeHelpMarker="_activeHelp_ "
+-    local endIndex=${#activeHelpMarker}
+-    local startIndex=$((${#activeHelpMarker}+1))
+-    local hasActiveHelp=0
+-    while IFS='\n' read -r comp; do
+-        # Check if this is an activeHelp statement (i.e., prefixed with $activeHelpMarker)
+-        if [ "${comp[1,$endIndex]}" = "$activeHelpMarker" ];then
+-            __swagger_debug "ActiveHelp found: $comp"
+-            comp="${comp[$startIndex,-1]}"
+-            if [ -n "$comp" ]; then
+-                compadd -x "${comp}"
+-                __swagger_debug "ActiveHelp will need delimiter"
+-                hasActiveHelp=1
+-            fi
+-
+-            continue
+-        fi
+-
+-        if [ -n "$comp" ]; then
+-            # If requested, completions are returned with a description.
+-            # The description is preceded by a TAB character.
+-            # For zsh's _describe, we need to use a : instead of a TAB.
+-            # We first need to escape any : as part of the completion itself.
+-            comp=${comp//:/\\:}
+-
+-            local tab="$(printf '\t')"
+-            comp=${comp//$tab/:}
+-
+-            __swagger_debug "Adding completion: ${comp}"
+-            completions+=${comp}
+-            lastComp=$comp
+-        fi
+-    done < <(printf "%s\n" "${out[@]}")
+-
+-    # Add a delimiter after the activeHelp statements, but only if:
+-    # - there are completions following the activeHelp statements, or
+-    # - file completion will be performed (so there will be choices after the activeHelp)
+-    if [ $hasActiveHelp -eq 1 ]; then
+-        if [ ${#completions} -ne 0 ] || [ $((directive & shellCompDirectiveNoFileComp)) -eq 0 ]; then
+-            __swagger_debug "Adding activeHelp delimiter"
+-            compadd -x "--"
+-            hasActiveHelp=0
+-        fi
+-    fi
+-
+-    if [ $((directive & shellCompDirectiveNoSpace)) -ne 0 ]; then
+-        __swagger_debug "Activating nospace."
+-        noSpace="-S ''"
+-    fi
+-
+-    if [ $((directive & shellCompDirectiveKeepOrder)) -ne 0 ]; then
+-        __swagger_debug "Activating keep order."
+-        keepOrder="-V"
+-    fi
+-
+-    if [ $((directive & shellCompDirectiveFilterFileExt)) -ne 0 ]; then
+-        # File extension filtering
+-        local filteringCmd
+-        filteringCmd='_files'
+-        for filter in ${completions[@]}; do
+-            if [ ${filter[1]} != '*' ]; then
+-                # zsh requires a glob pattern to do file filtering
+-                filter="\*.$filter"
+-            fi
+-            filteringCmd+=" -g $filter"
+-        done
+-        filteringCmd+=" ${flagPrefix}"
+-
+-        __swagger_debug "File filtering command: $filteringCmd"
+-        _arguments '*:filename:'"$filteringCmd"
+-    elif [ $((directive & shellCompDirectiveFilterDirs)) -ne 0 ]; then
+-        # File completion for directories only
+-        local subdir
+-        subdir="${completions[1]}"
+-        if [ -n "$subdir" ]; then
+-            __swagger_debug "Listing directories in $subdir"
+-            pushd "${subdir}" >/dev/null 2>&1
+-        else
+-            __swagger_debug "Listing directories in ."
+-        fi
+-
+-        local result
+-        _arguments '*:dirname:_files -/'" ${flagPrefix}"
+-        result=$?
+-        if [ -n "$subdir" ]; then
+-            popd >/dev/null 2>&1
+-        fi
+-        return $result
+-    else
+-        __swagger_debug "Calling _describe"
+-        if eval _describe $keepOrder "completions" completions $flagPrefix $noSpace; then
+-            __swagger_debug "_describe found some completions"
+-
+-            # Return the success of having called _describe
+-            return 0
+-        else
+-            __swagger_debug "_describe did not find completions."
+-            __swagger_debug "Checking if we should do file completion."
+-            if [ $((directive & shellCompDirectiveNoFileComp)) -ne 0 ]; then
+-                __swagger_debug "deactivating file completion"
+-
+-                # We must return an error code here to let zsh know that there were no
+-                # completions found by _describe; this is what will trigger other
+-                # matching algorithms to attempt to find completions.
+-                # For example zsh can match letters in the middle of words.
+-                return 1
+-            else
+-                # Perform file completion
+-                __swagger_debug "Activating file completion"
+-
+-                # We must return the result of this command, so it must be the
+-                # last command, or else we must store its result to return it.
+-                _arguments '*:filename:_files'" ${flagPrefix}"
+-            fi
+-        fi
+-    fi
+-}
+-
+-# don't run the completion function when being source-ed or eval-ed
+-if [ "$funcstack[1]" = "_swagger" ]; then
+-    _swagger
+-fi
+diff -ruN base/cmd/swagger/completion.go src/cmd/swagger/completion.go
+--- base/cmd/swagger/completion.go	2026-12-28 01:27:42.000000000 +0100
++++ src/cmd/swagger/completion.go	1970-01-01 01:00:00.000000000 +0100
+@@ -1,330 +0,0 @@
+-// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
+-// SPDX-License-Identifier: Apache-2.0
+-
+-package main
+-
+-import (
+-	"embed"
+-	"errors"
+-	"fmt"
+-	"io"
+-	"os"
+-	"path/filepath"
+-	"runtime"
+-	"slices"
+-	"strconv"
+-	"strings"
+-	"unicode"
+-
+-	flags "github.com/jessevdk/go-flags"
+-)
+-
+-// Shell completion works in two ways:
+-//
+-//   - the scripts printed by "swagger completion" call "swagger __complete", following the
+-//     protocol of github.com/spf13/cobra (the scripts are rendered by hack/completion-scripts);
+-//   - bash may run swagger itself with "complete -C swagger swagger", which sets COMP_LINE.
+-//
+-// Both answer with the completions of the go-flags parser.
+-
+-const (
+-	// goFlagsCompletion is the environment variable that switches a go-flags parser to completion.
+-	goFlagsCompletion = "GO_FLAGS_COMPLETION"
+-
+-	// completeRequest and completeNoDescRequest are the hidden commands that the completion
+-	// scripts call, with the words of the command line. The last word is the one to complete.
+-	completeRequest       = "__complete"
+-	completeNoDescRequest = "__completeNoDesc"
+-
+-	shellPowerShell = "powershell"
+-)
+-
+-//go:embed completion/swagger.bash completion/swagger.zsh completion/swagger.fish completion/swagger.ps1
+-var completionScripts embed.FS
+-
+-// shellScripts maps each supported shell to its completion script.
+-var shellScripts = map[string]string{ //nolint:gochecknoglobals // static table
+-	"bash":          "completion/swagger.bash",
+-	"zsh":           "completion/swagger.zsh",
+-	"fish":          "completion/swagger.fish",
+-	shellPowerShell: "completion/swagger.ps1",
+-}
+-
+-func supportedShells() []string {
+-	shells := make([]string, 0, len(shellScripts))
+-	for shell := range shellScripts {
+-		shells = append(shells, shell)
+-	}
+-	slices.Sort(shells)
+-
+-	return shells
+-}
+-
+-// completions returns the go-flags completions of args.
+-func completions(parser *flags.Parser, args []string) ([]flags.Completion, error) {
+-	if err := os.Setenv(goFlagsCompletion, "1"); err != nil {
+-		return nil, err
+-	}
+-
+-	var items []flags.Completion
+-	parser.CompletionHandler = func(completed []flags.Completion) {
+-		items = completed
+-	}
+-
+-	if _, err := parser.ParseArgs(args); err != nil {
+-		return nil, err
+-	}
+-
+-	if len(args) > 0 {
+-		dashOptions(items, args[len(args)-1])
+-	}
+-
+-	return items, nil
+-}
+-
+-// dashOptions writes the options in items with dashes when word, the word to complete, starts with a dash.
+-//
+-// On Windows, go-flags completes "--wa" to "/watch".
+-func dashOptions(items []flags.Completion, word string) {
+-	if !strings.HasPrefix(word, "-") {
+-		return
+-	}
+-
+-	for i, item := range items {
+-		name, isSlash := strings.CutPrefix(item.Item, "/")
+-		switch {
+-		case !isSlash:
+-			continue
+-		case len(name) == 1:
+-			items[i].Item = "-" + name
+-		default:
+-			items[i].Item = "--" + name
+-		}
+-	}
+-}
+-
+-// completeScriptRequest answers a request of a completion script: one completion per line, with
+-// a description after a tab unless noDesc is set, then the directive ":0".
+-//
+-// Directive 0 lets the shell complete file names when there is no completion. When all the
+-// completions are file names, it returns none: the shell completes files better (directories,
+-// quoting).
+-func completeScriptRequest(parser *flags.Parser, args []string, noDesc bool, w io.Writer) error {
+-	items, err := completions(parser, args)
+-	if err != nil {
+-		return err
+-	}
+-
+-	if !allFiles(items) {
+-		for _, item := range items {
+-			line := item.Item
+-			if desc, _, _ := strings.Cut(item.Description, "\n"); desc != "" && !noDesc {
+-				line += "\t" + desc
+-			}
+-			if _, werr := fmt.Fprintln(w, line); werr != nil {
+-				return werr
+-			}
+-		}
+-	}
+-
+-	_, err = fmt.Fprintln(w, ":0")
+-
+-	return err
+-}
+-
+-func allFiles(items []flags.Completion) bool {
+-	if len(items) == 0 {
+-		return false
+-	}
+-
+-	for _, item := range items {
+-		if _, err := os.Stat(item.Item); err != nil {
+-			return false
+-		}
+-	}
+-
+-	return true
+-}
+-
+-// bashCompletionArgs returns the words to complete when bash runs swagger for completion, as set
+-// up with "complete -C" (see docs/doc-site/usage/cli_helpers.md).
+-//
+-// Bash then sets COMP_LINE (the command line) and COMP_POINT (the cursor position in it). The
+-// words are those of COMP_LINE up to the cursor, without the program name. The last word is the
+-// one to complete: it is empty when the cursor follows a space.
+-//
+-// It returns false when COMP_LINE is not set, and when GO_FLAGS_COMPLETION is set (go-flags
+-// completion requested directly).
+-func bashCompletionArgs(getenv func(string) string) ([]string, bool) {
+-	line := getenv("COMP_LINE")
+-	if line == "" || getenv(goFlagsCompletion) != "" {
+-		return nil, false
+-	}
+-
+-	if point, err := strconv.Atoi(getenv("COMP_POINT")); err == nil && point >= 0 && point < len(line) {
+-		line = line[:point]
+-	}
+-
+-	words := strings.Fields(line)
+-	if len(words) == 0 {
+-		return nil, false
+-	}
+-
+-	args := words[1:]
+-	if r := []rune(line); unicode.IsSpace(r[len(r)-1]) {
+-		args = append(args, "")
+-	}
+-
+-	return args, true
+-}
+-
+-// completeBashCommand prints to w the completions of args, one per line, as bash expects from
+-// "complete -C".
+-//
+-// When all the completions are file names, it prints none: with "-o default", bash then
+-// completes file names itself.
+-func completeBashCommand(parser *flags.Parser, args []string, w io.Writer) error {
+-	items, err := completions(parser, args)
+-	if err != nil || allFiles(items) {
+-		return err
+-	}
+-
+-	for _, item := range items {
+-		if _, err := fmt.Fprintln(w, item.Item); err != nil {
+-			return err
+-		}
+-	}
+-
+-	return nil
+-}
+-
+-// shellName is the shell argument of "swagger completion". It completes to the supported shells.
+-type shellName string
+-
+-func (shellName) Complete(match string) []flags.Completion {
+-	var items []flags.Completion
+-	for _, shell := range supportedShells() {
+-		if strings.HasPrefix(shell, match) {
+-			items = append(items, flags.Completion{Item: shell})
+-		}
+-	}
+-
+-	return items
+-}
+-
+-// completionCommand prints the completion script of a shell.
+-type completionCommand struct {
+-	NoDescriptions bool `description:"complete without descriptions" long:"no-descriptions"`
+-
+-	Args struct {
+-		Shell shellName `description:"bash, zsh, fish or powershell (default: the shell named by $SHELL)" positional-arg-name:"shell"`
+-	} `positional-args:"yes"`
+-
+-	out    io.Writer
+-	getenv func(string) string
+-}
+-
+-//nolint:dupword // the help text holds the command "complete -o default -C swagger swagger"
+-const completionLongDescription = `Print the shell completion script for swagger.
+-
+-With no shell, the command uses the name of the shell in $SHELL (powershell on Windows when $SHELL is not set). $SHELL is your login shell: name the shell in your startup files.
+-
+-Bash: add this line to ~/.bashrc:
+-source <(swagger completion bash)
+-
+-Or write the script where the bash-completion package loads it:
+-swagger completion bash > ~/.local/share/bash-completion/completions/swagger
+-
+-Or let bash run swagger to complete, without a script and without descriptions:
+-complete -o default -C swagger swagger
+-
+-Zsh: add this line to ~/.zshrc, after compinit:
+-source <(swagger completion zsh)
+-
+-Or write the script as _swagger in a directory of $fpath:
+-swagger completion zsh > "${fpath[1]}/_swagger"
+-
+-Fish:
+-swagger completion fish > ~/.config/fish/completions/swagger.fish
+-
+-PowerShell: add this line to your profile:
+-swagger completion powershell | Out-String | Invoke-Expression
+-
+-Start a new shell for the setup to take effect.`
+-
+-// Execute prints the script.
+-func (c *completionCommand) Execute(_ []string) error {
+-	shell := string(c.Args.Shell)
+-	if shell == "" {
+-		detected, err := detectShell(c.getenvOrDefault())
+-		if err != nil {
+-			return err
+-		}
+-		shell = detected
+-	}
+-
+-	script, err := completionScript(shell, c.NoDescriptions)
+-	if err != nil {
+-		return err
+-	}
+-
+-	out := c.out
+-	if out == nil {
+-		out = os.Stdout
+-	}
+-	_, err = io.WriteString(out, script)
+-
+-	return err
+-}
+-
+-func (c *completionCommand) getenvOrDefault() func(string) string {
+-	if c.getenv != nil {
+-		return c.getenv
+-	}
+-
+-	return os.Getenv
+-}
+-
+-// completionScript returns the completion script of shell.
+-//
+-// Without descriptions, the script calls "__completeNoDesc" instead of "__complete".
+-func completionScript(shell string, noDesc bool) (string, error) {
+-	pth, ok := shellScripts[shell]
+-	if !ok {
+-		return "", fmt.Errorf("unsupported shell %q: use one of %s", shell, strings.Join(supportedShells(), ", "))
+-	}
+-
+-	b, err := completionScripts.ReadFile(pth)
+-	if err != nil {
+-		return "", err
+-	}
+-
+-	script := string(b)
+-	if noDesc {
+-		script = strings.Replace(script, " "+completeRequest+" ", " "+completeNoDescRequest+" ", 1)
+-	}
+-
+-	return script, nil
+-}
+-
+-// detectShell returns the supported shell that $SHELL names.
+-func detectShell(getenv func(string) string) (string, error) {
+-	shellPath := getenv("SHELL")
+-	if shellPath == "" {
+-		if runtime.GOOS == "windows" {
+-			return shellPowerShell, nil
+-		}
+-
+-		return "", errors.New("$SHELL is not set: name the shell, one of " + strings.Join(supportedShells(), ", "))
+-	}
+-
+-	shell := strings.TrimSuffix(filepath.Base(shellPath), ".exe")
+-	if shell == "pwsh" {
+-		shell = shellPowerShell
+-	}
+-	if _, ok := shellScripts[shell]; !ok {
+-		return "", fmt.Errorf("unsupported shell %q in $SHELL: name the shell, one of %s", shell, strings.Join(supportedShells(), ", "))
+-	}
+-
+-	return shell, nil
+-}
+diff -ruN base/cmd/swagger/completion_test.go src/cmd/swagger/completion_test.go
+--- base/cmd/swagger/completion_test.go	2026-12-28 01:27:42.000000000 +0100
++++ src/cmd/swagger/completion_test.go	1970-01-01 01:00:00.000000000 +0100
+@@ -1,222 +0,0 @@
+-// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
+-// SPDX-License-Identifier: Apache-2.0
+-
+-package main
+-
+-import (
+-	"bytes"
+-	"io"
+-	"runtime"
+-	"strconv"
+-	"strings"
+-	"testing"
+-
+-	flags "github.com/jessevdk/go-flags"
+-
+-	"github.com/go-openapi/testify/v2/assert"
+-	"github.com/go-openapi/testify/v2/require"
+-)
+-
+-func TestBashCompletionArgs(t *testing.T) {
+-	for _, tc := range []struct {
+-		name  string
+-		env   map[string]string
+-		args  []string
+-		isCmp bool
+-	}{
+-		{name: "not completing", env: map[string]string{}},
+-		{
+-			name: "swagger completion script sets GO_FLAGS_COMPLETION",
+-			env:  map[string]string{"COMP_LINE": "swagger gen", "COMP_POINT": "11", goFlagsCompletion: "1"},
+-		},
+-		{name: "commands", env: compEnv("swagger "), args: []string{""}, isCmp: true},
+-		{name: "partial word", env: compEnv("swagger gen"), args: []string{"gen"}, isCmp: true},
+-		{name: "after a word", env: compEnv("swagger generate  "), args: []string{"generate", ""}, isCmp: true},
+-		{
+-			name:  "cursor inside the line",
+-			env:   map[string]string{"COMP_LINE": "swagger generate server", "COMP_POINT": "12"},
+-			args:  []string{"gene"},
+-			isCmp: true,
+-		},
+-		{
+-			name:  "no COMP_POINT",
+-			env:   map[string]string{"COMP_LINE": "swagger serve --fl"},
+-			args:  []string{"serve", "--fl"},
+-			isCmp: true,
+-		},
+-		{name: "blank line", env: map[string]string{"COMP_LINE": "  ", "COMP_POINT": "2"}},
+-	} {
+-		t.Run(tc.name, func(t *testing.T) {
+-			args, ok := bashCompletionArgs(func(key string) string { return tc.env[key] })
+-			require.Equal(t, tc.isCmp, ok)
+-			assert.Equal(t, tc.args, args)
+-		})
+-	}
+-}
+-
+-func TestDashOptions(t *testing.T) {
+-	// the items that go-flags returns on Windows
+-	windowsItems := func() []flags.Completion {
+-		return []flags.Completion{{Item: "/watch"}, {Item: "/p"}, {Item: "--spec=a.yaml"}}
+-	}
+-
+-	for _, tc := range []struct {
+-		word string
+-		want []string
+-	}{
+-		{word: "--wa", want: []string{"--watch", "-p", "--spec=a.yaml"}},
+-		{word: "-", want: []string{"--watch", "-p", "--spec=a.yaml"}},
+-		{word: "/wa", want: []string{"/watch", "/p", "--spec=a.yaml"}},
+-		{word: "", want: []string{"/watch", "/p", "--spec=a.yaml"}},
+-	} {
+-		t.Run("word "+tc.word, func(t *testing.T) {
+-			items := windowsItems()
+-			dashOptions(items, tc.word)
+-
+-			got := make([]string, 0, len(items))
+-			for _, item := range items {
+-				got = append(got, item.Item)
+-			}
+-			assert.Equal(t, tc.want, got)
+-		})
+-	}
+-}
+-
+-func TestCompleteBashCommand(t *testing.T) {
+-	t.Setenv(goFlagsCompletion, "") // restored after completions sets it
+-
+-	for _, tc := range []struct {
+-		line string
+-		want []string
+-	}{
+-		{line: "swagger ", want: []string{"completion", "diff", "doc", "expand", "flatten", "generate", "init", "mixin", "self-update", "serve", "validate", "verify", "version"}},
+-		{line: "swagger generate s", want: []string{"server", "spec", "support"}},
+-		{line: "swagger serve --wa", want: []string{"--watch"}},
+-		{line: "swagger completion ", want: []string{"bash", "fish", "powershell", "zsh"}},
+-		{line: "swagger generate server --spec completion/swagger.b", want: []string{}}, // file names: left to bash
+-	} {
+-		t.Run(tc.line, func(t *testing.T) {
+-			args, ok := bashCompletionArgs(func(key string) string { return compEnv(tc.line)[key] })
+-			require.True(t, ok)
+-
+-			var out bytes.Buffer
+-			require.NoError(t, completeBashCommand(newParser(t), args, &out))
+-			assert.Equal(t, tc.want, strings.Fields(out.String()))
+-		})
+-	}
+-}
+-
+-func TestCompleteScriptRequest(t *testing.T) {
+-	t.Setenv(goFlagsCompletion, "")
+-
+-	for _, tc := range []struct {
+-		name   string
+-		args   []string
+-		noDesc bool
+-		want   string
+-	}{
+-		{
+-			name: "subcommands with descriptions",
+-			args: []string{"generate", "s"},
+-			want: "server\tgenerate all the files for a server application\n" +
+-				"spec\tgenerate a swagger spec document from a go application\n" +
+-				"support\tgenerate supporting files like the http server and the api builder\n:0\n",
+-		},
+-		{name: "without descriptions", args: []string{"generate", "s"}, noDesc: true, want: "server\nspec\nsupport\n:0\n"},
+-		{name: "option", args: []string{"serve", "--wa"}, want: "--watch\treload the spec when its file, or with --flatten a file it references, changes\n:0\n"},
+-		{name: "file names are left to the shell", args: []string{"generate", "server", "--spec", "completion/swagger.b"}, want: ":0\n"},
+-		{name: "no completion", args: []string{"validate", ""}, want: ":0\n"},
+-	} {
+-		t.Run(tc.name, func(t *testing.T) {
+-			var out bytes.Buffer
+-			require.NoError(t, completeScriptRequest(newParser(t), tc.args, tc.noDesc, &out))
+-			assert.Equal(t, tc.want, out.String())
+-		})
+-	}
+-}
+-
+-func TestCompletionCommand(t *testing.T) {
+-	firstLines := map[string]string{
+-		"bash":       "# bash completion V2 for swagger",
+-		"zsh":        "#compdef swagger",
+-		"fish":       "# fish completion for swagger",
+-		"powershell": "# powershell completion for swagger",
+-	}
+-
+-	for _, shell := range supportedShells() {
+-		t.Run(shell, func(t *testing.T) {
+-			for _, noDesc := range []bool{false, true} {
+-				var out bytes.Buffer
+-				cmd := completionCommand{NoDescriptions: noDesc, out: &out}
+-				cmd.Args.Shell = shellName(shell)
+-				require.NoError(t, cmd.Execute(nil))
+-
+-				script := out.String()
+-				assert.True(t, strings.HasPrefix(script, firstLines[shell]))
+-				assert.Contains(t, script, "Rendered by hack/completion-scripts")
+-
+-				// the script calls back swagger once, with or without descriptions
+-				request, other := " "+completeRequest+" ", " "+completeNoDescRequest+" "
+-				if noDesc {
+-					request, other = other, request
+-				}
+-				assert.Equal(t, 1, strings.Count(script, request))
+-				assert.NotContains(t, script, other)
+-			}
+-		})
+-	}
+-
+-	t.Run("detects the shell from $SHELL", func(t *testing.T) {
+-		var out bytes.Buffer
+-		cmd := completionCommand{out: &out, getenv: func(string) string { return "/usr/bin/zsh" }}
+-		require.NoError(t, cmd.Execute(nil))
+-		assert.True(t, strings.HasPrefix(out.String(), "#compdef swagger"))
+-	})
+-
+-	t.Run("rejects an unsupported shell", func(t *testing.T) {
+-		cmd := completionCommand{out: io.Discard, getenv: func(string) string { return "/bin/tcsh" }}
+-		err := cmd.Execute(nil)
+-		require.Error(t, err)
+-		assert.Contains(t, err.Error(), `unsupported shell "tcsh"`)
+-
+-		cmd = completionCommand{out: io.Discard}
+-		cmd.Args.Shell = "ksh"
+-		require.Error(t, cmd.Execute(nil))
+-	})
+-}
+-
+-func TestDetectShell(t *testing.T) {
+-	for _, tc := range []struct {
+-		shell string
+-		want  string
+-	}{
+-		{shell: "/bin/bash", want: "bash"},
+-		{shell: "/usr/local/bin/fish", want: "fish"},
+-		{shell: `C:\Program Files\PowerShell\7\pwsh.exe`, want: "powershell"},
+-	} {
+-		if strings.Contains(tc.shell, `\`) && runtime.GOOS != "windows" {
+-			continue // filepath.Base splits on / only
+-		}
+-		got, err := detectShell(func(string) string { return tc.shell })
+-		require.NoError(t, err)
+-		assert.Equal(t, tc.want, got)
+-	}
+-
+-	if runtime.GOOS != "windows" {
+-		_, err := detectShell(func(string) string { return "" })
+-		require.Error(t, err)
+-	}
+-}
+-
+-func newParser(t *testing.T) *flags.Parser {
+-	t.Helper()
+-	var doc docCommand
+-	parser, err := register(&doc)
+-	require.NoError(t, err)
+-
+-	return parser
+-}
+-
+-func compEnv(line string) map[string]string {
+-	return map[string]string{"COMP_LINE": line, "COMP_POINT": strconv.Itoa(len(line))}
+-}
+diff -ruN base/cmd/swagger/doc.go src/cmd/swagger/doc.go
+--- base/cmd/swagger/doc.go	2026-12-28 01:27:42.000000000 +0100
++++ src/cmd/swagger/doc.go	1970-01-01 01:00:00.000000000 +0100
+@@ -1,190 +0,0 @@
+-// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
+-// SPDX-License-Identifier: Apache-2.0
+-
+-// Command swagger is a CLI tool to work with Swagger specifications.
+-package main
+-
+-import (
+-	"cmp"
+-	"fmt"
+-	"iter"
+-	"os"
+-	"path/filepath"
+-	"slices"
+-	"strings"
+-
+-	flags "github.com/jessevdk/go-flags"
+-)
+-
+-type docCommand struct {
+-	Destination string `default:"./docs"                                                description:"Output destination folder"                        long:"dest"  short:"d"`
+-	Width       uint16 `default:"132"                                                   description:"Desired width in columns of the formatted output" long:"width" short:"w"`
+-	Include     bool   `description:"Adds a hugo shortcode include line after the help" long:"include-shortcode"                                       short:"i"`
+-	parser      *flags.Parser
+-}
+-
+-func (d *docCommand) Execute(_ []string) error {
+-	return d.gendoc()
+-}
+-
+-func (d *docCommand) gendoc() (err error) {
+-	if d.Destination == "" {
+-		const defaultFolder = "docs"
+-		d.Destination = defaultFolder
+-	}
+-
+-	const writableMode = 0o755
+-	if err = os.MkdirAll(d.Destination, writableMode); err != nil {
+-		return err
+-	}
+-
+-	for documented := range documentCLI(d.parser) {
+-		if err = d.documentCommand(documented); err != nil {
+-			return err
+-		}
+-	}
+-
+-	return nil
+-}
+-
+-func (d *docCommand) documentCommand(documented doc) (err error) {
+-	file, err := os.Create(filepath.Join(d.Destination, documented.Target))
+-	if err != nil {
+-		return err
+-	}
+-	defer func() {
+-		_ = file.Close()
+-	}()
+-
+-	stdout := os.Stdout
+-	stderr := os.Stderr
+-
+-	// front matter
+-	fmt.Fprintln(file, "---")
+-	fmt.Fprintf(file, "title: %q\n", documented.Title)
+-	fmt.Fprintf(file, "description: %q\n", documented.Description)
+-	fmt.Fprintf(file, "weight: %d\n", documented.Index)
+-	fmt.Fprintln(file, "---")
+-	fmt.Fprintln(file, "")
+-
+-	// markdown formatting
+-	fmt.Fprintf(file, "## %s\n", documented.Title)
+-	fmt.Fprintln(file, "")
+-	fmt.Fprintln(file, "```cmd")
+-
+-	// go-flags formats a help message by polling the width of the stdin terminal: we give it a pseudo-tty, sized at 132 cols.
+-	const (
+-		defaultTermWidth = 132
+-		builtinTermWidth = 80
+-	)
+-	if d.Width < builtinTermWidth {
+-		d.Width = defaultTermWidth
+-	}
+-	restore, err := setTermsize(d.Width)
+-	if err != nil {
+-		return err
+-	}
+-	defer restore()
+-
+-	// go-flags writes help messages to stdout: redirecting here
+-	defer func() {
+-		os.Stdout = stdout
+-		os.Stderr = stderr
+-	}()
+-
+-	os.Stdout = file
+-	os.Stderr = file
+-
+-	// run the command with --help flag; swallow the error systematically returned by go-flag on --help
+-	_ = run(d.parser, documented.Args)
+-
+-	fmt.Fprintln(file, "```")
+-	if d.Include {
+-		fmt.Fprintln(file, "")
+-		stem := fileStem(documented.Target)
+-		fmt.Fprintf(file, `{{%% include file="%s_include.md" %%}}`, stem)
+-		fmt.Fprintf(file, "\n")
+-	}
+-
+-	return nil
+-}
+-
+-func fileStem(name string) string {
+-	ext := filepath.Ext(name)
+-
+-	return strings.TrimSuffix(name, ext)
+-}
+-
+-type doc struct {
+-	Title       string
+-	Description string
+-	Target      string
+-	Args        []string
+-	Index       int // the index in the tree of commands: used to weight the produced pages
+-}
+-
+-// documentCLI yields an iterator over the tree of commands and their subcommands.
+-func documentCLI(parser *flags.Parser) iter.Seq[doc] {
+-	return func(yield func(doc) bool) {
+-		i := 1
+-		rootDoc := doc{
+-			Title:       "All commands",
+-			Description: "All swagger commands",
+-			Index:       i,
+-			Target:      "commands.md",
+-			Args:        []string{"--help"},
+-		}
+-		if !yield(rootDoc) {
+-			return
+-		}
+-
+-		i++
+-		for cmdDoc := range documentCommands([]string{}, &i, parser.Commands()) {
+-			if !yield(cmdDoc) {
+-				return
+-			}
+-		}
+-	}
+-}
+-
+-func documentCommands(parents []string, index *int, commands []*flags.Command) iter.Seq[doc] {
+-	var prefix, parent string
+-	if len(parents) > 0 {
+-		prefix = strings.Join(parents, "_") + "_"
+-		parent = strings.Join(parents, " ") + " "
+-	}
+-	slices.SortStableFunc(commands, func(a, b *flags.Command) int {
+-		return cmp.Compare(a.Name, b.Name)
+-	})
+-
+-	return func(yield func(doc) bool) {
+-		for _, cmd := range commands {
+-			const addedArgs = 2
+-			args := make([]string, 0, len(parents)+addedArgs)
+-			args = append(args, parents...)
+-			args = append(args, cmd.Name, "--help")
+-
+-			cmdDoc := doc{
+-				Title:       parent + cmd.Name,
+-				Description: cmd.ShortDescription,
+-				Target:      prefix + cmd.Name + ".md",
+-				Args:        args,
+-				Index:       *index,
+-			}
+-			if !yield(cmdDoc) {
+-				return
+-			}
+-			*index++
+-
+-			children := slices.Clone(parents)
+-			children = slices.Grow(children, 1)
+-			children = append(children, cmd.Name)
+-			for subCmd := range documentCommands(children, index, cmd.Commands()) {
+-				if !yield(subCmd) {
+-					return
+-				}
+-				*index++
+-			}
+-		}
+-	}
+-}
+diff -ruN base/cmd/swagger/doc_others.go src/cmd/swagger/doc_others.go
+--- base/cmd/swagger/doc_others.go	2026-12-28 01:27:42.000000000 +0100
++++ src/cmd/swagger/doc_others.go	1970-01-01 01:00:00.000000000 +0100
+@@ -1,10 +0,0 @@
+-//go:build !unix
+-
+-// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
+-// SPDX-License-Identifier: Apache-2.0
+-
+-package main
+-
+-func setTermsize(cols uint16) (restore func(), err error) {
+-	return func() {}, nil // noop on windows
+-}
+diff -ruN base/cmd/swagger/doc_test.go src/cmd/swagger/doc_test.go
+--- base/cmd/swagger/doc_test.go	2026-12-28 01:27:42.000000000 +0100
++++ src/cmd/swagger/doc_test.go	1970-01-01 01:00:00.000000000 +0100
+@@ -1,23 +0,0 @@
+-// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
+-// SPDX-License-Identifier: Apache-2.0
+-
+-package main
+-
+-import (
+-	"testing"
+-
+-	"github.com/go-openapi/testify/v2/require"
+-)
+-
+-func TestDoc(t *testing.T) {
+-	var doc docCommand
+-	parser, err := register(&doc)
+-	require.NoError(t, err)
+-
+-	d := &docCommand{
+-		Destination: t.TempDir(),
+-		parser:      parser,
+-	}
+-
+-	require.NoError(t, d.gendoc())
+-}
+diff -ruN base/cmd/swagger/doc_unix.go src/cmd/swagger/doc_unix.go
+--- base/cmd/swagger/doc_unix.go	2026-12-28 01:27:42.000000000 +0100
++++ src/cmd/swagger/doc_unix.go	1970-01-01 01:00:00.000000000 +0100
+@@ -1,44 +0,0 @@
+-//go:build unix
+-
+-// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
+-// SPDX-License-Identifier: Apache-2.0
+-
+-package main
+-
+-import (
+-	"syscall"
+-
+-	"github.com/creack/pty"
+-	"golang.org/x/sys/unix"
+-)
+-
+-func setTermsize(cols uint16) (restore func(), err error) {
+-	master, slave, err := pty.Open()
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	const termRows uint16 = 80
+-	size := &pty.Winsize{Rows: termRows, Cols: cols, X: 0, Y: 0}
+-	err = pty.Setsize(slave, size)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	stdin, err := unix.Dup(syscall.Stdin)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	if err = unix.Dup2(int(slave.Fd()), syscall.Stdin); err != nil {
+-		return nil, err
+-	}
+-
+-	return func() {
+-		// close pseudo-tty machinery
+-		_ = slave.Close()
+-		_ = master.Close()
+-		// restore stdin
+-		_ = unix.Dup2(stdin, syscall.Stdin)
+-	}, nil
+-}
+diff -ruN base/cmd/swagger/main.go src/cmd/swagger/main.go
+--- base/cmd/swagger/main.go	1970-01-01 01:00:00.000000000 +0100
++++ src/cmd/swagger/main.go	2026-12-28 01:04:21.416460839 +0100
+@@ -0,0 +1,5 @@
++package main
++
++import "github.com/go-swagger/go-swagger/cmd/swagger/app"
++
++func main() { app.Main() }
+diff -ruN base/cmd/swagger/swagger.go src/cmd/swagger/swagger.go
+--- base/cmd/swagger/swagger.go	2026-12-28 01:27:42.000000000 +0100
++++ src/cmd/swagger/swagger.go	1970-01-01 01:00:00.000000000 +0100
+@@ -1,231 +0,0 @@
+-// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
+-// SPDX-License-Identifier: Apache-2.0
+-
+-package main
+-
+-import (
+-	"errors"
+-	"fmt"
+-	"io"
+-	"log"
+-	"os"
+-
+-	flags "github.com/jessevdk/go-flags"
+-
+-	"github.com/go-swagger/go-swagger/cmd/swagger/commands"
+-	"github.com/go-swagger/go-swagger/cmd/swagger/commands/generate"
+-	"github.com/go-swagger/go-swagger/cmd/swagger/internal/diag"
+-)
+-
+-var opts struct {
+-	// General options applicable to all commands
+-	Quiet   func()       `description:"silence logs"          long:"quiet"      short:"q"`
+-	LogFile func(string) `description:"redirect logs to file" long:"log-output" value-name:"LOG-FILE"`
+-	// Version bool `long:"version" short:"v" description:"print the version of the command"`
+-}
+-
+-func main() {
+-	var doc docCommand
+-	parser, err := register(&doc)
+-	if err != nil {
+-		log.Fatal(err)
+-	}
+-
+-	clone, err := register(&doc)
+-	if err != nil {
+-		log.Fatal(err)
+-	}
+-	doc.parser = clone
+-
+-	if len(os.Args) > 1 && (os.Args[1] == completeRequest || os.Args[1] == completeNoDescRequest) {
+-		if err = completeScriptRequest(parser, os.Args[2:], os.Args[1] == completeNoDescRequest, os.Stdout); err != nil {
+-			os.Exit(1)
+-		}
+-
+-		return
+-	}
+-
+-	if args, ok := bashCompletionArgs(os.Getenv); ok {
+-		if err = completeBashCommand(parser, args, os.Stdout); err != nil {
+-			os.Exit(1)
+-		}
+-
+-		return
+-	}
+-
+-	if err = run(parser, os.Args[1:]); err != nil {
+-		os.Exit(1)
+-	}
+-}
+-
+-// printError prints err as go-flags does with its PrintErrors option: help on stdout, other errors on stderr. It
+-// skips an error that a command logged as a diagnostic.
+-func printError(err error) {
+-	if diag.IsReported(err) {
+-		return
+-	}
+-
+-	if flagsErr, ok := errors.AsType[*flags.Error](err); ok && flagsErr.Type == flags.ErrHelp {
+-		fmt.Fprintln(os.Stdout, err)
+-
+-		return
+-	}
+-
+-	fmt.Fprintln(os.Stderr, err)
+-}
+-
+-func register(doc *docCommand) (*flags.Parser, error) {
+-	// run prints the errors, and leaves out those a command logged as a diagnostic
+-	parser := flags.NewNamedParser("swagger", flags.HelpFlag|flags.PassDoubleDash)
+-	_, err := parser.AddGroup("Application Options", "", &opts)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	parser.ShortDescription = "helps you keep your API well described"
+-	parser.LongDescription = `
+-Swagger tries to support you as best as possible when building APIs.
+-
+-It aims to represent the contract of your API with a language agnostic description of your application in json or yaml.
+-`
+-	_, err = parser.AddCommand("validate", "validate the swagger document", "validate the provided swagger document against a swagger spec", &commands.ValidateSpec{})
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	verifyCommand, err := parser.AddCommand(
+-		"verify",
+-		"check generated files",
+-		"Check for missing or out-of-date generated files.",
+-		&struct{}{},
+-	)
+-	if err != nil {
+-		return nil, err
+-	}
+-	verifyServer, err := verifyCommand.AddCommand(
+-		"server",
+-		"check generated server files",
+-		"Check for missing or out-of-date generated server files. Supply the swagger document as a positional argument or with --spec.",
+-		&generate.VerifyServer{},
+-	)
+-	if err != nil {
+-		return nil, err
+-	}
+-	verifyServer.FindOptionByLongName("spec").Description = "the spec file to verify against, as an alternative to the positional argument"
+-
+-	_, err = parser.AddCommand("init", "initialize a spec document", "initialize a swagger spec document", &commands.InitCmd{})
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	_, err = parser.AddCommand("version", "print the version of go-swagger", "print the version of the swagger command you're running", &commands.PrintVersion{})
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	_, err = parser.AddCommand("self-update", "update swagger to the latest release", "replace the running swagger binary with a release binary from GitHub, after checking its sha256", &commands.SelfUpdate{})
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	_, err = parser.AddCommand("serve", "serve spec and docs", "serve one or several specs and swagger or redoc documentation ui", &commands.ServeCmd{})
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	_, err = parser.AddCommand("expand", "expand $ref fields in a swagger spec", "expands the $refs in a swagger document to inline schemas", &commands.ExpandSpec{})
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	_, err = parser.AddCommand("flatten", "flattens a swagger document", "expand the remote references in a spec and move inline schemas to definitions, after flattening there are no complex inlined anymore", &commands.FlattenSpec{})
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	_, err = parser.AddCommand("mixin", "merge swagger documents", "merge additional specs into first/primary spec by copying their paths and definitions", &commands.MixinSpec{})
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	_, err = parser.AddCommand("diff", "diff swagger documents", "diff specs showing which changes will break existing clients", &commands.DiffCommand{})
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	markdown := &generate.Markdown{} // shares its options with its subcommand "site"
+-	generateCmd := &commands.Generate{Markdown: markdown}
+-	genpar, err := parser.AddCommand("generate", "generate go code", "generate go code for the swagger spec file", generateCmd)
+-	if err != nil {
+-		return nil, err
+-	}
+-	for _, cmd := range genpar.Commands() {
+-		switch cmd.Name {
+-		case "spec":
+-			cmd.ShortDescription = "generate a swagger spec document from a go application"
+-			cmd.LongDescription = cmd.ShortDescription
+-		case "client":
+-			cmd.ShortDescription = "generate all the files for a client library"
+-			cmd.LongDescription = cmd.ShortDescription
+-		case "server":
+-			cmd.ShortDescription = "generate all the files for a server application"
+-			cmd.LongDescription = cmd.ShortDescription
+-		case "model":
+-			cmd.ShortDescription = "generate one or more models from the swagger spec"
+-			cmd.LongDescription = cmd.ShortDescription
+-		case "support":
+-			cmd.ShortDescription = "generate supporting files like the http server and the api builder"
+-			cmd.LongDescription = cmd.ShortDescription
+-		case "operation":
+-			cmd.ShortDescription = "generate one or more server operations from the swagger spec"
+-			cmd.LongDescription = cmd.ShortDescription
+-		case "markdown":
+-			cmd.ShortDescription = "generate a markdown representation from the swagger spec"
+-			cmd.LongDescription = cmd.ShortDescription
+-
+-			cmd.SubcommandsOptional = true
+-			const siteDescription = "generate a folder of markdown pages for Hugo from the swagger spec"
+-			if _, err = cmd.AddCommand("site", siteDescription, siteDescription, generate.NewMarkdownSite(markdown)); err != nil {
+-				return nil, err
+-			}
+-		case "cli":
+-			cmd.ShortDescription = "generate a command line client tool from the swagger spec"
+-			cmd.LongDescription = cmd.ShortDescription
+-		}
+-	}
+-
+-	_, err = parser.AddCommand("completion", "print the shell completion script", completionLongDescription, &completionCommand{})
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	_, err = parser.AddCommand("doc", "generate CLI usage documentation as markdown", "", doc)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	return parser, nil
+-}
+-
+-func run(parser *flags.Parser, args []string) error {
+-	opts.Quiet = func() {
+-		log.SetOutput(io.Discard)
+-		diag.SetQuiet()
+-	}
+-
+-	opts.LogFile = func(logfile string) {
+-		f, err := os.Create(logfile)
+-		if err != nil {
+-			log.Fatalf("cannot write to file %s: %v", logfile, err)
+-		}
+-		log.SetOutput(f)
+-		diag.SetOutput(f)
+-	}
+-
+-	_, err := parser.ParseArgs(args)
+-	if err != nil {
+-		printError(err)
+-	}
+-
+-	return err
+-}
+diff -ruN base/cmd/swagger/swagger_test.go src/cmd/swagger/swagger_test.go
+--- base/cmd/swagger/swagger_test.go	2026-12-28 01:27:42.000000000 +0100
++++ src/cmd/swagger/swagger_test.go	1970-01-01 01:00:00.000000000 +0100
+@@ -1,112 +0,0 @@
+-// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
+-// SPDX-License-Identifier: Apache-2.0
+-
+-package main
+-
+-import (
+-	"fmt"
+-	"os"
+-	"path/filepath"
+-	"testing"
+-
+-	"github.com/go-openapi/testify/v2/assert"
+-	"github.com/go-openapi/testify/v2/require"
+-)
+-
+-func TestSwagger(t *testing.T) {
+-	stdout := os.Stdout
+-	t.Cleanup(func() {
+-		os.Stdout = stdout
+-	})
+-	os.Stdout = discard(t)
+-	var doc docCommand
+-	parser, err := register(&doc)
+-	require.NoError(t, err)
+-
+-	err = run(parser, []string{"--help"})
+-	require.Error(t, err)
+-}
+-
+-func discard(t *testing.T) *os.File {
+-	discard, err := os.Open(os.DevNull)
+-	require.NoError(t, err)
+-
+-	return discard
+-}
+-
+-func TestVerify(t *testing.T) {
+-	invoke := func(t *testing.T, args ...string) error {
+-		t.Helper()
+-		parser, err := register(new(docCommand))
+-		require.NoError(t, err)
+-		return run(parser, args)
+-	}
+-
+-	t.Run("requires a subcommand", func(t *testing.T) {
+-		assert.ErrorContains(t, invoke(t, "verify"), "Please specify the server command")
+-	})
+-
+-	t.Run("requires a spec", func(t *testing.T) {
+-		assert.ErrorContains(t, invoke(t, "verify", "server"), "exactly one")
+-	})
+-
+-	t.Run("rejects a spec supplied twice", func(t *testing.T) {
+-		assert.ErrorContains(
+-			t,
+-			invoke(t, "verify", "server", "--spec", "swagger.yaml", "swagger.yaml"),
+-			"specified twice",
+-		)
+-	})
+-
+-	generateServer := func(t *testing.T) string {
+-		t.Helper()
+-		spec, err := filepath.Abs("../../testdata/codegen/tasklist.basic.yml")
+-		require.NoError(t, err)
+-		t.Chdir(t.TempDir())
+-		require.NoError(t, os.WriteFile("go.mod", []byte("module example.org/verify\n"), 0o600))
+-		require.NoError(t, invoke(t, "generate", "server", spec))
+-		return spec
+-	}
+-
+-	t.Run("accepts current server files with either spec form", func(t *testing.T) {
+-		spec := generateServer(t)
+-		assert.NoError(t, invoke(t, "verify", "server", spec))
+-		assert.NoError(t, invoke(t, "verify", "server", "--spec", spec))
+-	})
+-
+-	t.Run("reports missing and edited files without writing them", func(t *testing.T) {
+-		spec := generateServer(t)
+-		file := filepath.Join("models", "price.go")
+-		require.NoError(t, os.Remove(file))
+-		stale := filepath.Join("models", "currency.go")
+-		edit := []byte("// local edit\n")
+-		require.NoError(t, os.WriteFile(stale, edit, 0o600))
+-		err := invoke(t, "verify", "server", spec)
+-		assert.ErrorContains(t, err, file)
+-		assert.ErrorContains(t, err, fmt.Sprintf("generated file %q is out of date", stale))
+-		data, err := os.ReadFile(stale)
+-		require.NoError(t, err)
+-		assert.Equal(t, edit, data)
+-		_, err = os.Stat(file)
+-		assert.ErrorIs(t, err, os.ErrNotExist)
+-	})
+-
+-	t.Run("accepts the flags that initialized the module", func(t *testing.T) {
+-		spec, err := filepath.Abs("../../testdata/codegen/tasklist.basic.yml")
+-		require.NoError(t, err)
+-		t.Chdir(t.TempDir())
+-		flags := []string{"--init-module", "--module-path", "example.org/verify", spec}
+-		require.NoError(t, invoke(t, append([]string{"generate", "server"}, flags...)...))
+-		assert.NoError(t, invoke(t, append([]string{"verify", "server"}, flags...)...))
+-	})
+-
+-	t.Run("does not initialize a module", func(t *testing.T) {
+-		spec, err := filepath.Abs("../../testdata/codegen/tasklist.basic.yml")
+-		require.NoError(t, err)
+-		t.Chdir(t.TempDir())
+-		require.Error(t, invoke(t, "verify", "server", "--init-module", spec))
+-		entries, err := os.ReadDir(".")
+-		require.NoError(t, err)
+-		assert.Empty(t, entries)
+-	})
+-}
+diff -ruN base/generator/extensions.go src/generator/extensions.go
+--- base/generator/extensions.go	1970-01-01 01:00:00.000000000 +0100
++++ src/generator/extensions.go	2026-12-28 01:04:21.417460855 +0100
+@@ -0,0 +1,19 @@
++package generator
++
++import (
++	"text/template"
++
++	"github.com/go-openapi/strfmt"
++)
++
++var linkedFuncs []func(template.FuncMap)
++
++// LinkFuncs adds the template functions of a package linked in the command.
++func LinkFuncs(add func(template.FuncMap)) { linkedFuncs = append(linkedFuncs, add) }
++
++// LinkFormats adds the formats of a package linked in the command.
++func LinkFormats(register func(strfmt.ExtendedRegistry) error) {
++	if err := register(strfmt.Default.(strfmt.ExtendedRegistry)); err != nil {
++		panic(err)
++	}
++}
+diff -ruN base/generator/internal/plugins/template_plugin_nonwin.go src/generator/internal/plugins/template_plugin_nonwin.go
+--- base/generator/internal/plugins/template_plugin_nonwin.go	2026-12-28 01:27:42.000000000 +0100
++++ src/generator/internal/plugins/template_plugin_nonwin.go	2026-12-28 01:04:21.425460990 +0100
+@@ -9,6 +9,8 @@
+ 	"fmt"
+ 	"plugin"
+ 	"text/template"
++
++	"github.com/go-openapi/strfmt"
+ )
+ 
+ func loadFuncMapPlugin(pluginPath string) (template.FuncMap, error) {
+@@ -17,6 +19,16 @@
+ 		return nil, fmt.Errorf("could not open the template plugin %q: %w", pluginPath, err)
+ 	}
+ 
++	if register, err := loaded.Lookup("RegisterFormats"); err == nil {
++		add, ok := register.(func(strfmt.ExtendedRegistry) error)
++		if !ok {
++			return nil, fmt.Errorf("RegisterFormats is a %T: %w", register, ErrInvalidPlugin)
++		}
++		if err := add(strfmt.Default.(strfmt.ExtendedRegistry)); err != nil {
++			return nil, err
++		}
++	}
++
+ 	symbol, err := loaded.Lookup("AddFuncs")
+ 	if err != nil {
+ 		return nil, fmt.Errorf("the template plugin %q exports no AddFuncs: %w", pluginPath, err)
+diff -ruN base/generator/prepare.go src/generator/prepare.go
+--- base/generator/prepare.go	2026-12-28 01:27:42.000000000 +0100
++++ src/generator/prepare.go	2026-12-28 01:04:21.424460972 +0100
+@@ -4,6 +4,7 @@
+ package generator
+ 
+ import (
++	"text/template"
+ 	"embed"
+ 	"errors"
+ 	"fmt"
+@@ -389,6 +390,12 @@
+ func (g *GenOpts) templateSources() ([]templatesrepo.Option, error) {
+ 	// a plugin contributes functions, and functions are bound when templates are parsed, so they
+ 	// are gathered before anything is read.
++	for _, add := range linkedFuncs {
++		funcs := make(template.FuncMap)
++		add(funcs)
++		codegenfuncs.Merge(g.funcMap, funcs)
++	}
++
+ 	if g.TemplatePlugin != "" {
+ 		funcs, err := plugins.LoadFuncMap(g.TemplatePlugin)
+ 		if err != nil {

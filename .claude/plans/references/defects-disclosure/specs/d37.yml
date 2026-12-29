@@ -1,0 +1,16 @@
+swagger: "2.0"
+info: {title: d37, version: "1"}
+paths: {}
+definitions:
+  Identifier:
+    type: object
+    properties:
+      value: {type: string}
+      assigner:
+        allOf:
+          - type: object
+            properties:
+              display: {type: string}
+              identifier:
+                allOf:
+                  - $ref: '#/definitions/Identifier'

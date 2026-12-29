@@ -1,0 +1,128 @@
+// SPDX-FileCopyrightText: Copyright 2015-2025 go-swagger maintainers
+// SPDX-License-Identifier: Apache-2.0
+
+package strfmt
+
+import "reflect"
+
+// SchemaRegistry answers the questions of a spec or data validator.
+//
+// A format applies to one swagger type, and its name is unique in a registry. The same Go type is never registered for
+// two swagger types: its JSON encoding is either a string or a number.
+type SchemaRegistry interface {
+	// FormatType returns the Go type of a format, for a swagger type.
+	//
+	// It returns false when the format applies to another swagger type: "duration" is unknown to an "integer".
+	FormatType(swaggerType, format string) (reflect.Type, bool)
+
+	// SchemaInfo returns the swagger type and the format of a Go type.
+	SchemaInfo(goType reflect.Type) (swaggerType, format string, ok bool)
+}
+
+// CodegenRegistry answers the questions of a code generator. It exposes no [reflect.Type].
+type CodegenRegistry interface {
+	GoFormat(swaggerType, format string) (GoFormat, bool)
+}
+
+// ExtendedRegistry serves both. A registry built from a configuration file only implements [CodegenRegistry].
+type ExtendedRegistry interface {
+	Registry
+	SchemaRegistry
+	CodegenRegistry
+}
+
+// GoFormat describes the Go type of a format to a code generator.
+type GoFormat struct {
+	Format      string // name known to the registry, to pass to Parse and Validates
+	SwaggerType string // the one swagger type the format applies to
+	GoType      string // type name, without its package
+	PkgPath     string
+	PkgAlias    string // empty: the package name
+	Underlying  Underlying
+	Zero        string   // zero value expression, without the package
+	Ordered     Ordering // how to compare two values, for minimum and maximum
+	Registered  bool     // false: codegen only, the generated code must not call Parse or Validates
+}
+
+// Underlying tells what the Go type is made of. Anything but UnderlyingOther is a scalar.
+type Underlying uint8
+
+const (
+	UnderlyingOther Underlying = iota // struct, slice, array...: no constant, no conversion
+	UnderlyingString
+	UnderlyingInteger
+	UnderlyingFloat
+	UnderlyingBool
+)
+
+// Ordering tells how generated code compares two values of a format.
+//
+// It is [OrderedNone] unless the format applies to "number" or "integer": JSON schema ignores minimum and maximum on
+// anything else, whatever the Go type is.
+//
+// The implementation of [CodegenRegistry] states it: strfmt finds it from the Go type, a configuration file declares it.
+type Ordering uint8
+
+const (
+	OrderedNone       Ordering = iota // no minimum nor maximum
+	OrderedNative                     // a < b
+	OrderedCmp                        // a.Cmp(b) < 0
+	OrderedCmpPointer                 // a.Cmp(&b) < 0
+)
+
+func underlyingOf(t reflect.Type) Underlying {
+	switch t.Kind() {
+	case reflect.String:
+		return UnderlyingString
+	case reflect.Bool:
+		return UnderlyingBool
+	case reflect.Float32, reflect.Float64:
+		return UnderlyingFloat
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return UnderlyingInteger
+	default:
+		return UnderlyingOther
+	}
+}
+
+// orderingOf prefers a Cmp method to the native operators.
+func orderingOf(swaggerType string, t reflect.Type) Ordering {
+	if swaggerType != "number" && swaggerType != "integer" {
+		return OrderedNone
+	}
+
+	const receiverAndArg = 2
+	ptr := reflect.PointerTo(t)
+	m, ok := ptr.MethodByName("Cmp")
+	if ok && m.Type.NumIn() == receiverAndArg && m.Type.NumOut() == 1 && m.Type.Out(0).Kind() == reflect.Int {
+		switch m.Type.In(1) {
+		case t:
+			return OrderedCmp
+		case ptr:
+			return OrderedCmpPointer
+		}
+	}
+
+	switch underlyingOf(t) {
+	case UnderlyingInteger, UnderlyingFloat:
+		return OrderedNative
+	default:
+		return OrderedNone
+	}
+}
+
+func zeroOf(t reflect.Type, name string) string {
+	switch t.Kind() {
+	case reflect.String:
+		return name + `("")`
+	case reflect.Bool:
+		return name + "(false)"
+	case reflect.Slice, reflect.Map:
+		return name + "(nil)"
+	case reflect.Struct, reflect.Array:
+		return name + "{}"
+	default:
+		return name + "(0)"
+	}
+}

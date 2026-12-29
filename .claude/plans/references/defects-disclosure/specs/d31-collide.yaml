@@ -1,0 +1,22 @@
+swagger: '2.0'
+info: {title: d31, version: '1'}
+paths: {}
+definitions:
+  Cluster:
+    type: object
+    properties:
+      blueprintInputs:
+        type: array
+        items:
+          type: object
+          properties:
+            propertyValue: {type: string}
+      blueprint:
+        type: object
+        properties:
+          inputs:
+            type: array
+            items:
+              type: object
+              properties:
+                referenceConfiguration: {type: string}

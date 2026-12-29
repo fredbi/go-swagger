@@ -1,0 +1,30 @@
+# Draft of the `formats:` section, for review. Same facts as strfmt.GoFormat, plus `alias` and `aliases`.
+formats:
+  # A number format. Its type implements strfmt.NumberFormat.
+  - format: decimal
+    aliases: [bigDecimal, money]
+    type: number               # string, number or integer
+    go_type: Decimal           # without its package
+    package: example.com/formats
+    alias: formats             # Go import name, when it is not the end of the path
+    underlying: other          # other (default), string, integer, float, bool
+    zero: "Decimal{}"          # default: from go_type and underlying
+    ordered: cmp               # none (default), native, cmp, cmp_pointer
+    multiple_of: method        # none (default), native, method, method_pointer
+
+  # A string format. Its type implements strfmt.Format.
+  - format: sku
+    type: string
+    go_type: SKU
+    package: example.com/formats
+    underlying: string
+
+  # An override of a format of strfmt.
+  - format: date-time
+    type: string
+    go_type: Timestamp
+    package: example.com/formats
+
+  # No go_type: more names for a format that exists already (to confirm, Q14).
+  - format: duration
+    aliases: [timeout]

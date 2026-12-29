@@ -1,0 +1,14 @@
+swagger: "2.0"
+info: {title: d22, version: "1"}
+securityDefinitions:
+  my-key: {type: apiKey, in: header, name: X-Key-A}
+  my_key: {type: apiKey, in: header, name: X-Key-B}
+security:
+  - my-key: []
+  - my_key: []
+paths:
+  /items:
+    get:
+      operationId: listItems
+      responses:
+        200: {description: ok}

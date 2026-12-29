@@ -1,0 +1,23 @@
+swagger: "2.0"
+info: {title: d32, version: "1"}
+paths: {}
+definitions:
+  Config:
+    type: object
+    properties:
+      host:
+        allOf:
+          - type: object
+            properties:
+              isolation:
+                type: string
+                enum: [default, process]
+      mode:
+        type: string
+        enum: [fast, slow]
+      rich:
+        type: object
+        properties:
+          mode:
+            type: string
+            enum: [red, blue]

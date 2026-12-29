@@ -1,0 +1,141 @@
+package app
+
+import (
+	"errors"
+	"fmt"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+)
+
+const self = "github.com/go-swagger/go-swagger"
+
+type buildCommand struct {
+	With   string `long:"with" required:"true" description:"import path of the package"`
+	Module string `long:"module-dir" default:"." description:"directory of the module that has the package"`
+	Plugin bool   `long:"plugin" description:"build a go plugin for this swagger, instead of a new swagger"`
+	Source string `long:"source" description:"go-swagger source directory (development builds)"`
+	Output string `long:"output" short:"o" required:"true"`
+}
+
+func (b *buildCommand) Execute([]string) error {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return errors.New("no build info")
+	}
+	userDir, err := filepath.Abs(b.Module)
+	if err != nil {
+		return err
+	}
+	userModule, err := goCommand(userDir, "list", "-m")
+	if err != nil {
+		return err
+	}
+	userModule = strings.TrimSpace(userModule)
+	pkgDir := filepath.Join(userDir, strings.TrimPrefix(b.With, userModule))
+	hasFuncs, hasFormats, err := exports(pkgDir)
+	if err != nil {
+		return err
+	}
+	output, _ := filepath.Abs(b.Output)
+
+	dir, err := os.MkdirTemp("", "swagger-build")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+
+	settings := map[string]string{}
+	for _, s := range info.Settings {
+		settings[s.Key] = s.Value
+	}
+
+	var mod, main strings.Builder
+	fmt.Fprintf(&mod, "module swagger.build/custom\n\ngo 1.26.0\ntoolchain %s\n\nrequire %s v0.0.0\nreplace %s => %s\n", info.GoVersion, userModule, userModule, userDir)
+	args := []string{"build", "-o", output}
+	if b.Plugin {
+		if settings["CGO_ENABLED"] != "1" {
+			return errors.New("this swagger is built with CGO_ENABLED=0 and can't load a plugin: build a new swagger instead, without --plugin")
+		}
+		for _, dep := range info.Deps {
+			fmt.Fprintf(&mod, "replace %s => %s %s\n", dep.Path, dep.Path, dep.Version)
+		}
+		args = append(args, "-buildmode=plugin")
+		for _, flag := range []string{"-tags", "-trimpath", "-race"} {
+			if value, ok := settings[flag]; ok {
+				args = append(args, flag+"="+value)
+			}
+		}
+		fmt.Fprintf(&main, "package main\n\nimport (\n\t\"text/template\"\n\n\tp %q\n\t\"github.com/go-openapi/strfmt\"\n)\n\nvar (\n\t_ template.FuncMap\n\t_ strfmt.Registry\n)\n\n", b.With)
+		if hasFuncs {
+			main.WriteString("func AddFuncs(f template.FuncMap) { p.AddFuncs(f) }\n")
+		}
+		if hasFormats {
+			main.WriteString("func RegisterFormats(r strfmt.ExtendedRegistry) error { return p.RegisterFormats(r) }\n")
+		}
+	} else {
+		version := info.Main.Version
+		if b.Source != "" {
+			fmt.Fprintf(&mod, "require %s v0.0.0\nreplace %s => %s\n", self, self, b.Source)
+		} else {
+			fmt.Fprintf(&mod, "require %s %s\n", self, version)
+		}
+		args = append(args, "-ldflags=-s -w")
+		fmt.Fprintf(&main, "package main\n\nimport (\n\tp %q\n\t%q\n\t%q\n)\n\nfunc main() {\n", b.With, self+"/cmd/swagger/app", self+"/generator")
+		if hasFuncs {
+			main.WriteString("\tgenerator.LinkFuncs(p.AddFuncs)\n")
+		}
+		if hasFormats {
+			main.WriteString("\tgenerator.LinkFormats(p.RegisterFormats)\n")
+		}
+		main.WriteString("\tapp.Main()\n}\n")
+	}
+	for name, content := range map[string]string{"go.mod": mod.String(), "main.go": main.String()} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			return err
+		}
+	}
+	if _, err := goCommand(dir, "mod", "tidy"); err != nil {
+		return err
+	}
+	_, err = goCommand(dir, append(args, ".")...)
+
+	return err
+}
+
+func goCommand(dir string, args ...string) (string, error) {
+	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("go %s: %w\n%s", args[0], err, stderr.String())
+	}
+
+	return string(out), nil
+}
+
+func exports(dir string) (funcs, formats bool, err error) {
+	pkgs, err := parser.ParseDir(token.NewFileSet(), dir, func(f fs.FileInfo) bool { return !strings.HasSuffix(f.Name(), "_test.go") }, 0)
+	if err != nil {
+		return false, false, err
+	}
+	for _, pkg := range pkgs {
+		for _, file := range pkg.Files {
+			funcs = funcs || file.Scope.Lookup("AddFuncs") != nil
+			formats = formats || file.Scope.Lookup("RegisterFormats") != nil
+		}
+	}
+	if !funcs && !formats {
+		return false, false, fmt.Errorf("%s exports neither AddFuncs nor RegisterFormats", dir)
+	}
+
+	return funcs, formats, nil
+}

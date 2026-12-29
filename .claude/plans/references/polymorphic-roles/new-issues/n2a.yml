@@ -1,0 +1,17 @@
+swagger: "2.0"
+info: {title: n2, version: "1"}
+paths: {}
+definitions:
+  Object:
+    type: object
+    discriminator: type
+    required: [type]
+    additionalProperties: true
+    properties:
+      type: {type: string}
+  Component:
+    allOf:
+      - $ref: '#/definitions/Object'
+      - type: object
+        properties:
+          name: {type: string}

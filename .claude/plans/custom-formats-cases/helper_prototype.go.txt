@@ -1,0 +1,30 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+
+	"example.com/shop/custom"
+	"github.com/go-openapi/strfmt"
+)
+
+func main() {
+	r := strfmt.NewFormats().(strfmt.ExtendedRegistry)
+	if err := r.AddNumber("number", "decimal", new(custom.Decimal), custom.IsDecimal); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	g, _ := r.GoFormat("number", "decimal")
+	out := bufio.NewWriter(os.Stdout)
+	_ = json.NewEncoder(out).Encode(g)
+	out.Flush()
+	in := bufio.NewScanner(os.Stdin)
+	for in.Scan() {
+		name, data, _ := strings.Cut(in.Text(), " ")
+		fmt.Fprintln(out, r.Validates(name, data))
+		out.Flush()
+	}
+}

@@ -1,0 +1,38 @@
+package rt
+
+import (
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"example.com/shop/custom"
+	"example.com/shop/gl/restapi"
+	"example.com/shop/gl/restapi/operations"
+	"github.com/go-openapi/loads"
+	"github.com/go-openapi/runtime/middleware"
+	"github.com/go-openapi/strfmt"
+)
+
+func call(t *testing.T, label string) {
+	doc, _ := loads.Embedded(restapi.SwaggerJSON, restapi.SwaggerJSON)
+	api := operations.NewShopAPI(doc)
+	api.AddAHandler = operations.AddAHandlerFunc(func(p operations.AddAParams) middleware.Responder {
+		return operations.NewAddAOK().WithPayload(p.Body)
+	})
+	h := api.Serve(nil)
+	for _, q := range []string{"p=2.25&s=K1", "p=2.255", "s=bad"} {
+		r := httptest.NewRequest("POST", "/a?"+q, strings.NewReader(`{"b":3.25,"k":"K2"}`))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		t.Log(label, q, w.Code, strings.TrimSpace(w.Body.String()))
+	}
+}
+
+func Test(t *testing.T) {
+	call(t, "as generated:")
+	if err := custom.RegisterFormats(strfmt.Default.(strfmt.ExtendedRegistry)); err != nil {
+		t.Fatal(err)
+	}
+	call(t, "formats registered:")
+}

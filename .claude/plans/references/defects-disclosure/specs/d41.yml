@@ -1,0 +1,17 @@
+swagger: "2.0"
+info: {title: d41, version: "1"}
+paths: {}
+definitions:
+  Schema:
+    type: object
+    discriminator: kind
+    required: [kind]
+    properties:
+      kind: {type: string}
+      enum:
+        type: array
+        items: {type: string}
+  BooleanSchema:
+    allOf:
+      - $ref: '#/definitions/Schema'
+      - type: object

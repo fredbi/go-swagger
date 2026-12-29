@@ -1,0 +1,15 @@
+diff --git a/generator/model.go b/generator/model.go
+index 4b1b78f..e8cea88 100644
+--- a/generator/model.go
++++ b/generator/model.go
+@@ -313,6 +313,10 @@ func makeGenDefinitionHierarchy(name, pkg, container string, schema spec.Schema,
+ 	}
+ 
+ 	dsi, ok := di.Discriminators["#/definitions/"+name]
++	if !ok && pg.GenSchema.IsArray && !pg.GenSchema.IsTuple {
++		// an array of base types is a slice of the interface, not an interface itself
++		pg.GenSchema.IsBaseType = false
++	}
+ 	if ok {
+ 		// when these 2 are true then the schema will render as an interface
+ 		pg.GenSchema.IsBaseType = true

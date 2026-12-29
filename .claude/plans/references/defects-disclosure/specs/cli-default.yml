@@ -1,0 +1,14 @@
+swagger: "2.0"
+info: {title: cli-default, version: "1"}
+paths:
+  /resources:
+    get:
+      operationId: listResources
+      parameters:
+        - name: kinds
+          in: query
+          type: array
+          items: {type: string}
+          default: [a, b]
+      responses:
+        200: {description: ok}

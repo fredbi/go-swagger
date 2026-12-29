@@ -1,0 +1,23 @@
+swagger: "2.0"
+info: {title: n4, version: "1"}
+paths: {}
+definitions:
+  Toy:
+    type: object
+    properties:
+      label: {type: string}
+  Pet:
+    type: object
+    discriminator: petType
+    required: [petType]
+    properties:
+      petType: {type: string}
+      toys:
+        type: array
+        items: {$ref: '#/definitions/Toy'}
+  Cat:
+    allOf:
+      - $ref: '#/definitions/Pet'
+      - type: object
+        properties:
+          lives: {type: integer}

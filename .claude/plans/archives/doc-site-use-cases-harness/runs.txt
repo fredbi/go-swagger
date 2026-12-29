@@ -1,0 +1,11 @@
+examples/models_extensible_tuple-extra.yaml|-skipval|--skip-validation
+examples/models_json-schema-support_rejected.yaml|-skipval|--skip-validation
+examples/models_json-schema-support_pattern.yaml|-skipval|--skip-validation
+examples/models_validation_default-required.yaml|-skipval|--skip-validation
+examples/models_nullability_omitempty.yaml|-noomit|--no-default-omit-empty
+examples/models_extensible_closed.yaml|-strict|--strict-additional-properties
+examples/models_validation_rooted.yaml|-rooted|--rooted-error-path
+examples/models_validation_enum-ci.yaml|-enumci|--with-model-enum-ci
+examples/models_tags_default.yaml|-tags|--struct-tags=yaml
+examples/models_tags_order.yaml|-order|--keep-spec-order
+examples/models_tags_example.yaml|-extags|--struct-tags=example --struct-tags=description

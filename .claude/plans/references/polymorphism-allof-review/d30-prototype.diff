@@ -1,0 +1,14 @@
+diff --git a/generator/model.go b/generator/model.go
+index 293bad5..296b160 100644
+--- a/generator/model.go
++++ b/generator/model.go
+@@ -1484,6 +1484,9 @@ func (sg *schemaGenContext) buildItems() error {
+ 		// in swagger, arrays MUST have an items schema
+ 		return nil
+ 	}
++	if len(sg.Schema.Type) > 0 && !sg.Schema.Type.Contains("array") {
++		return fmt.Errorf("%s: items are only allowed on an array, not on type %v", sg.Name, sg.Schema.Type)
++	}
+ 
+ 	// in Items spec, we have either Schema (array) or Schemas (tuple)
+ 	presentsAsSingle := sg.Schema.Items.Schema != nil

@@ -1,0 +1,16 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"/><title>t</title><script type="module" src="https://unpkg.com/rapidoc/dist/rapidoc-min.js"></script><style>
+ body{margin:0;padding:0} :root{--docui-bar:44px}
+ #docui-bar{position:sticky;top:0;z-index:1000;box-sizing:border-box;height:var(--docui-bar);display:flex;align-items:center;gap:.5em;padding:0 1em;background:#1b1b1b;color:#fff;font:14px sans-serif}
+ rapi-doc{height:calc(100vh - var(--docui-bar))}
+</style></head><body>
+<div id="docui-bar"><label for="docui-spec">Select a definition</label><select id="docui-spec"><option value="Swagger Petstore 1.0.0" data-url="a.json">Swagger Petstore 1.0.0</option><option value="Second API 1.0.0" data-url="b.json">Second API 1.0.0</option></select></div>
+<rapi-doc></rapi-doc>
+<script>
+ (function(){
+  const sel=document.getElementById('docui-spec'), q=new URLSearchParams(location.search), want=q.get('urls.primaryName');
+  for(const o of sel.options) if(o.value===want) o.selected=true;
+  document.querySelector('rapi-doc').setAttribute('spec-url', sel.selectedOptions[0].dataset.url);
+  sel.addEventListener('change',()=>{q.set('urls.primaryName',sel.value);location.href=location.pathname+'?'+q;});
+ })();
+</script>
+</body></html>

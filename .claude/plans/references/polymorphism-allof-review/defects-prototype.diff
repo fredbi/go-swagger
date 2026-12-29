@@ -1,0 +1,197 @@
+diff --git a/generator/model.go b/generator/model.go
+index 4b1b78f..296b160 100644
+--- a/generator/model.go
++++ b/generator/model.go
+@@ -10,6 +10,7 @@ import (
+ 	"os"
+ 	"path"
+ 	"path/filepath"
++	"reflect"
+ 	"slices"
+ 	"sort"
+ 	"strconv"
+@@ -313,6 +314,10 @@ func makeGenDefinitionHierarchy(name, pkg, container string, schema spec.Schema,
+ 	}
+ 
+ 	dsi, ok := di.Discriminators["#/definitions/"+name]
++	if !ok && pg.GenSchema.IsArray && !pg.GenSchema.IsTuple {
++		// an array of base types is a slice of the interface, not an interface itself
++		pg.GenSchema.IsBaseType = false
++	}
+ 	if ok {
+ 		// when these 2 are true then the schema will render as an interface
+ 		pg.GenSchema.IsBaseType = true
+@@ -789,7 +794,8 @@ func (sg *schemaGenContext) buildProperties() error {
+ 		return err
+ 	}
+ 
+-	for k, v := range sg.Schema.Properties {
++	for _, k := range slices.Sorted(maps.Keys(sg.Schema.Properties)) {
++		v := sg.Schema.Properties[k]
+ 		vv := v
+ 
+ 		// check if this requires de-anonymizing, if so lift this as a new struct and extra schema
+@@ -1167,7 +1173,7 @@ func (sg *schemaGenContext) buildAdditionalProperties() error {
+ 			sg.MergeResult(pg, false)
+ 			sg.ExtraSchemas[pg.Name] = pg.GenSchema
+ 
+-			sg.Schema.AdditionalProperties.Schema = spec.RefProperty("#/definitions/" + pg.Name)
++			sg.Schema.AdditionalProperties = &spec.SchemaOrBool{Allows: true, Schema: spec.RefProperty("#/definitions/" + pg.Name)}
+ 			sg.IsVirtual = true
+ 
+ 			comprop := sg.NewAdditionalProperty(*sg.Schema.AdditionalProperties.Schema)
+@@ -1302,6 +1308,16 @@ func (sg *schemaGenContext) makeNewType(name string, schema spec.Schema) *schema
+ 	if sp.Definitions == nil {
+ 		sp.Definitions = make(spec.Definitions)
+ 	}
++	if existing, taken := sp.Definitions[name]; taken && name != sg.Name && !reflect.DeepEqual(existing, schema) {
++		base := name
++		for i := 1; ; i++ {
++			name = base + strconv.Itoa(i)
++			other, used := sp.Definitions[name]
++			if !used || reflect.DeepEqual(other, schema) {
++				break
++			}
++		}
++	}
+ 	sp.Definitions[name] = schema
+ 	pg := schemaGenContext{
+ 		diagnostics:                sg.diagnostics,
+@@ -1357,7 +1373,7 @@ func (sg *schemaGenContext) buildArray() error {
+ 		if err != nil {
+ 			return err
+ 		}
+-		sg.Schema.Items.Schema = field
++		sg.Schema.Items = &spec.SchemaOrArray{Schema: field}
+ 
+ 		return sg.makeGenSchema()
+ 	}
+@@ -1370,7 +1386,7 @@ func (sg *schemaGenContext) buildArray() error {
+ 		}
+ 		sg.MergeResult(pg, false)
+ 		sg.ExtraSchemas[pg.Name] = pg.GenSchema
+-		sg.Schema.Items.Schema = spec.RefProperty("#/definitions/" + pg.Name)
++		sg.Schema.Items = &spec.SchemaOrArray{Schema: spec.RefProperty("#/definitions/" + pg.Name)}
+ 		sg.IsVirtual = true
+ 		return sg.makeGenSchema()
+ 	}
+@@ -1468,6 +1484,9 @@ func (sg *schemaGenContext) buildItems() error {
+ 		// in swagger, arrays MUST have an items schema
+ 		return nil
+ 	}
++	if len(sg.Schema.Type) > 0 && !sg.Schema.Type.Contains("array") {
++		return fmt.Errorf("%s: items are only allowed on an array, not on type %v", sg.Name, sg.Schema.Type)
++	}
+ 
+ 	// in Items spec, we have either Schema (array) or Schemas (tuple)
+ 	presentsAsSingle := sg.Schema.Items.Schema != nil
+@@ -1565,7 +1584,7 @@ func (sg *schemaGenContext) buildAdditionalItems() error {
+ 			if err := pg.makeGenSchema(); err != nil {
+ 				return err
+ 			}
+-			sg.Schema.AdditionalItems.Schema = spec.RefProperty("#/definitions/" + pg.Name)
++			sg.Schema.AdditionalItems = &spec.SchemaOrBool{Allows: true, Schema: spec.RefProperty("#/definitions/" + pg.Name)}
+ 			pg.GenSchema.HasValidations = true
+ 			sg.MergeResult(pg, false)
+ 			sg.ExtraSchemas[pg.Name] = pg.GenSchema
+diff --git a/generator/model_mapstack.go b/generator/model_mapstack.go
+index c77868e..3339877 100644
+--- a/generator/model_mapstack.go
++++ b/generator/model_mapstack.go
+@@ -38,7 +38,7 @@ func newMapStack(context *schemaGenContext) (first, last *mapStack, err error) {
+ 				sch := spec.RefProperty("#/definitions/" + nw.Name)
+ 				l.NewObj = nw
+ 
+-				l.Type.AdditionalProperties.Schema = sch
++				l.Type.AdditionalProperties = &spec.SchemaOrBool{Allows: true, Schema: sch}
+ 				l.ValueRef = l.Context.NewAdditionalProperty(*sch)
+ 			}
+ 
+diff --git a/generator/support.go b/generator/support.go
+index 6b8998f..406ccdc 100644
+--- a/generator/support.go
++++ b/generator/support.go
+@@ -326,7 +326,8 @@ func (a *appGenerator) makeCodegenApp() (GenApp, error) {
+ 	sharedAnalysis := newModelAnalysis(a.SpecDoc, a.Analyzed, a.GenOpts)
+ 
+ 	genModels := make(GenDefinitions, 0, len(a.Models))
+-	for mn, m := range a.Models {
++	for _, mn := range slices.Sorted(maps.Keys(a.Models)) {
++		m := a.Models[mn]
+ 		model, errDef := makeGenDefinitionWithAnalysis(
+ 			mn,
+ 			a.ModelsPackage,
+diff --git a/generator/templates/schema.gotmpl b/generator/templates/schema.gotmpl
+index cf414c9..fd1cbc5 100644
+--- a/generator/templates/schema.gotmpl
++++ b/generator/templates/schema.gotmpl
+@@ -11,7 +11,7 @@ type {{ .GoName }} {{ template "typeSchemaType" . }}{{/* For types declared as $
+   {{- if or .IsComplexObject .IsTuple .IsAdditionalProperties }}{{/* TODO(fred): handle case of subtype inheriting from base type with AdditionalProperties, issue #2220 */}}
+ {{ if .Name }}type {{ if not .IsExported }}{{ .Name }}{{ else }}{{ .GoName }}{{ end }}{{ end }} {{ template "schemaBody" . }}
+     {{- range .Properties }}
+-      {{- if .IsBaseType }}
++      {{- if and .IsBaseType (not $.IsTuple) }}
+         // {{ .GoName}} gets the {{ humanize .Name }} of this base type.{{/* all properties which are of a base type propagate its interface */}}
+         func ({{ $.ReceiverName}} *{{ $.GoName}}) {{ .GoName}}() {{ template "schemaType" . }}{
+           {{- if eq $.DiscriminatorField .Name }}
+diff --git a/generator/templates/schemabody.gotmpl b/generator/templates/schemabody.gotmpl
+index d78181b..d207186 100644
+--- a/generator/templates/schemabody.gotmpl
++++ b/generator/templates/schemabody.gotmpl
+@@ -45,7 +45,7 @@
+     {{ end }}
+   {{ end }}
+   {{range .Properties}}
+-    {{ if or (not $.IsExported) ($.IsBaseType) (.IsBaseType) }}
++    {{ if or (not $.IsExported) ($.IsBaseType) (and .IsBaseType (not $.IsTuple)) }}
+       {{ if $.IsTuple }}{{ template "privtuplefield" . }}{{ else }}{{template "privstructfield" . }}{{ end }}{{ else }}{{ if $.IsTuple }}{{ template "tuplefield" . }}{{ else }}{{template "structfield" . }}{{ end }}{{ end}}
+   {{ end }}
+   {{- if .HasAdditionalProperties }}
+diff --git a/generator/templates/serializers/tuple.gotmpl b/generator/templates/serializers/tuple.gotmpl
+index a4ce6c3..b19acb6 100644
+--- a/generator/templates/serializers/tuple.gotmpl
++++ b/generator/templates/serializers/tuple.gotmpl
+@@ -15,6 +15,12 @@ func ({{.ReceiverName}} *{{ .GoName }}) UnmarshalJSON(raw []byte) error {
+   var lastIndex int
+   {{ end }}
+   {{ range $idx, $val := .Properties }}if len(stage1) > {{ $idx }} {
++    {{- if .IsBaseType }}
++    data{{ .GoName }}, err := Unmarshal{{ .GoType }}(bytes.NewReader(stage1[{{ $idx }}]), runtime.JSONConsumer())
++    if err != nil {
++      return err
++    }
++    {{- else }}
+     var data{{ .GoName }} {{ template "dereffedSchemaType" . }}
+     buf = bytes.NewBuffer(stage1[{{ $idx }}])
+     dec := json.NewDecoder(buf)
+@@ -22,7 +28,8 @@ func ({{.ReceiverName}} *{{ .GoName }}) UnmarshalJSON(raw []byte) error {
+     if err := dec.Decode(&data{{ .GoName }}); err != nil {
+       return err
+     }
+-    {{ .ReceiverName }}.{{ if .IsExported }}{{ .GoName }}{{ else }}{{ camelize .Name }}{{ end }} = {{ if .IsNullable }}&{{ end }}data{{ .GoName }}
++    {{- end }}
++    {{ .ReceiverName }}.{{ if .IsExported }}{{ .GoName }}{{ else }}{{ camelize .Name }}{{ end }} = {{ if and .IsNullable (not .IsBaseType) }}&{{ end }}data{{ .GoName }}
+     {{ if $.AdditionalItems }}
+     lastIndex = {{ $idx }}
+     {{ end }}
+@@ -32,6 +39,12 @@ func ({{.ReceiverName}} *{{ .GoName }}) UnmarshalJSON(raw []byte) error {
+   // stage 3: hydrates AdditionalItems
+   if len(stage1) > lastIndex+1 {
+     for _, val := range stage1[lastIndex+1:] {
++      {{- if .AdditionalItems.IsBaseType }}
++      toadd, err := Unmarshal{{ .AdditionalItems.GoType }}(bytes.NewReader(val), runtime.JSONConsumer())
++      if err != nil {
++        return err
++      }
++      {{- else }}
+       var toadd {{ template "schemaType" .AdditionalItems }}
+       buf = bytes.NewBuffer(val)
+       dec := json.NewDecoder(buf)
+@@ -39,6 +52,7 @@ func ({{.ReceiverName}} *{{ .GoName }}) UnmarshalJSON(raw []byte) error {
+       if err := dec.Decode(&toadd); err != nil {
+         return err
+       }
++      {{- end }}
+       {{- with .AdditionalItems }}
+         {{ $.ValueExpression }}.{{- if .IsExported }}{{ .GoName }}{{ else }}{{ camelize .Name }}{{ end }} = append({{ $.ValueExpression }}.{{- if .IsExported }}{{ .GoName }}{{ else }}{{ camelize .Name }}{{ end }}, toadd)
+       {{- end }}

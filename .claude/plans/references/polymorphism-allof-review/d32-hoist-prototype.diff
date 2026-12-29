@@ -1,0 +1,13 @@
+diff --git a/generator/model.go b/generator/model.go
+index 296b160..2a63217 100644
+--- a/generator/model.go
++++ b/generator/model.go
+@@ -823,7 +823,7 @@ func (sg *schemaGenContext) buildProperties() error {
+ 			}
+ 			vv = *field
+ 			hasValidation = true
+-		case tpe.IsComplexObject && tpe.IsAnonymous && len(v.Properties) > 0:
++		case tpe.IsComplexObject && tpe.IsAnonymous && (len(v.Properties) > 0 || slices.ContainsFunc(v.AllOf, func(m spec.Schema) bool { return m.Ref.String() == "" && len(m.Properties) > 0 })):
+ 			// this is an anonymous complex construct: build a new type for it
+ 			pg := sg.makeNewStruct(sg.makeRefName()+sg.mangler.GoName(k), v)
+ 			pg.IsTuple = sg.IsTuple

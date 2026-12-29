@@ -1,0 +1,12 @@
+swagger: "2.0"
+info: {title: d19, version: "1"}
+paths:
+  /a:
+    get:
+      operationId: GetItems
+      responses:
+        200: {description: from /a}
+  /items:
+    get:
+      responses:
+        200: {description: from /items}
